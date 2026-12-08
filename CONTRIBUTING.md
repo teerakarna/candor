@@ -10,6 +10,13 @@ fingerprinting/budget model are still settling.
 - [kubebuilder](https://book.kubebuilder.io/) 4.x.
 - `make test` (runs `envtest` against a real control plane — not mocked) and `make lint` before
   opening a PR. CI runs the same two via `ci.yml`, plus a k8s-version matrix and `make test-e2e`.
+- `scripts/ci.sh` runs everything `ci.yml` runs in one command: `make build`, `make test`,
+  `make lint-config`, `make lint`, `make test-e2e`, then the Grafana dashboard import check. Install
+  first: Go at the version in `go.mod`, a Docker-compatible runtime (for Kind and the Grafana
+  container), `kind`, `curl`, `jq` and `python3`. Port 3000 must be free for the Grafana check. The
+  Makefile fetches its own pinned Go tools into `bin/` (`GOLANGCI_LINT_VERSION`,
+  `KUSTOMIZE_VERSION`, `CONTROLLER_TOOLS_VERSION`; the envtest versions come from `go.mod`). The
+  Grafana image tag is pinned twice, in `ci.yml` and in `scripts/ci.sh`, and kept in sync by hand.
 - `make dev-up` for a real cluster to poke at by hand - creates (or reuses) a persistent local
   Kind cluster, builds the image, and deploys Candor onto it. Safe to re-run after a code change
   (rebuilds and redeploys). `make dev-status` / `make dev-down` alongside it. Separate from the
