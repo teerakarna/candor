@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -158,5 +159,18 @@ func TestEnrich_MissingUsageIsZero(t *testing.T) {
 	}
 	if resp.Usage.InputTokens != 0 || resp.Usage.OutputTokens != 0 {
 		t.Errorf("Usage = %+v, want zero counts when the response has no usage fields", resp.Usage)
+	}
+}
+
+// The prompt's hypothesis count must follow llm.MaxHypotheses, the same constant the schema and
+// the controller use, so changing it cannot leave the prompt asking for a different number.
+func TestBuildPromptUsesMaxHypotheses(t *testing.T) {
+	got := buildPrompt(llm.Request{Provider: "trivy", Kind: "Deployment", Name: "api", Severity: "HIGH", Summary: "s"})
+	want := "Provide 1-" + strconv.Itoa(llm.MaxHypotheses) + " ranked hypotheses"
+	if !strings.Contains(got, want) {
+		t.Errorf("prompt does not contain %q", want)
+	}
+	if strings.Contains(got, "%!") {
+		t.Errorf("prompt has a formatting error: %s", got)
 	}
 }
