@@ -245,6 +245,13 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 		return llm.Response{}, fmt.Errorf("anthropic API returned status %d", httpResp.StatusCode)
 	}
 
+	// JSON with a success status is still not the model's answer if it carries an error, or has
+	// neither of the things a Messages reply always has. That is a gateway or a wrong address,
+	// so it is a plain error and keeps retrying.
+	if resp.Error != nil || (len(resp.Content) == 0 && resp.StopReason == "") {
+		return llm.Response{}, fmt.Errorf("reply with status %d is not an Anthropic message", httpResp.StatusCode)
+	}
+
 	// From here on the model has answered and the call is billed, so a failure still reports usage.
 	usage := llm.Usage{Provider: providerName, InputTokens: resp.Usage.InputTokens, OutputTokens: resp.Usage.OutputTokens}
 

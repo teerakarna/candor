@@ -224,6 +224,12 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 		return llm.Response{}, fmt.Errorf("ollama API returned status %d", httpResp.StatusCode)
 	}
 
+	// JSON with a success status but no message content is not a chat reply: a gateway or a wrong
+	// address, more likely than the model. A plain error, which keeps retrying.
+	if resp.Message.Content == "" {
+		return llm.Response{}, fmt.Errorf("reply with status %d has no message content", httpResp.StatusCode)
+	}
+
 	// From here on the model has answered, so a failure still reports usage.
 	usage := llm.Usage{Provider: providerName, InputTokens: resp.PromptEvalCount, OutputTokens: resp.EvalCount}
 

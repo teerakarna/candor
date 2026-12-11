@@ -300,21 +300,29 @@ func TestBuildPromptUsesMaxHypotheses(t *testing.T) {
 	}
 }
 
-// A proxy answering 200 with its own error page is not the model answering. It must stay a plain
-// error, which retries until the proxy is fixed, and not use up the Finding's attempts.
+// Something that is not the model answering 200 (a proxy's error page, a gateway's own JSON, a
+// wrong address) must stay a plain error, which retries until it is fixed, and not use up the
+// Finding's attempts.
 func TestEnrich_NonProviderReplyIsNotAnUnusableAnswer(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("content-type", "text/html")
-		_, _ = w.Write([]byte("<html><body>Bad gateway</body></html>"))
-	}))
-	defer srv.Close()
+	for name, body := range map[string]string{
+		"html page":       "<html><body>Bad gateway</body></html>",
+		"json error body": `{"error":{"type":"upstream","message":"no route"}}`,
+		"unrelated json":  `{"status":"ok"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
 
-	c := New("test-key", WithBaseURL(srv.URL))
-	_, err := c.Enrich(context.Background(), llm.Request{Provider: testProvider, Kind: testKind, Name: testName})
-	if err == nil {
-		t.Fatal("want an error for a reply that is not JSON")
-	}
-	if llm.IsUnusableAnswer(err) {
-		t.Errorf("a proxy's error page is marked as an unusable answer: %v", err)
+			c := New("test-key", WithBaseURL(srv.URL))
+			_, err := c.Enrich(context.Background(), llm.Request{Provider: testProvider, Kind: testKind, Name: testName})
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			if llm.IsUnusableAnswer(err) {
+				t.Errorf("marked as an unusable answer: %v", err)
+			}
+		})
 	}
 }

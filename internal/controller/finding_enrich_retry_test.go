@@ -150,8 +150,7 @@ func TestFindingReconciler_UnusableAnswer_RetriesAreBoundedAndDelayed(t *testing
 	}
 	h.wantCalls(2)
 
-	// Third failure is the last quick one: the next is a day away, and a condition and an Event
-	// say so.
+	// Third failure is the last quick one: the next is a day away, and the condition says so.
 	h.now = h.now.Add(enrichRetryDelays[1])
 	if res := h.reconcile(); res.RequeueAfter != enrichCooldown {
 		t.Fatalf("RequeueAfter = %v, want %v once the quick retries are used up", res.RequeueAfter, enrichCooldown)
@@ -615,7 +614,7 @@ func TestFindingReconciler_UnusableAnswer_NoRetryOnceResolved(t *testing.T) {
 	h.wantCalls(1)
 }
 
-// A call held back by the budget is looked at again, not left for the next resync.
+// A retry that comes due while the budget is spent is looked at again, not dropped.
 func TestFindingReconciler_UnusableAnswer_RetryHeldByBudgetIsRescheduled(t *testing.T) {
 	policy := testPolicy(1)
 	h := newRetryHarness(t, unusableAnswer(), policy)

@@ -88,8 +88,8 @@ const enrichCooldown = 24 * time.Hour
 // slow. Clearing status.enrichmentFailure by hand gives a fingerprint a fresh set.
 const maxEnrichAttemptsTotal = maxEnrichAttempts + 7
 
-// enrichBudgetRecheck is how soon a Finding whose call was held back by the budget is looked at
-// again. Nothing else would bring it back when the budget window resets.
+// enrichBudgetRecheck is how soon a Finding with a retry due is looked at again when the budget
+// held that retry back.
 const enrichBudgetRecheck = time.Hour
 
 // enrichRetryDelay is how long to wait after the given number of unusable answers.
@@ -346,9 +346,14 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 			r.Recorder.Eventf(policy, corev1.EventTypeWarning, "BudgetExhausted",
 				"enrichment for %s/%s skipped - budget exhausted (%d/%d calls this window)",
 				finding.Namespace, finding.Name, policy.Status.BudgetCallsUsed, policy.Spec.Budget.MaxCalls)
-			// Looked at again later: nothing else would bring this Finding back when the budget
-			// window resets, short of an unrelated event or the next resync.
-			return ctrl.Result{RequeueAfter: enrichBudgetRecheck}, true, r.markEnrichPending(ctx, finding, failure)
+			held := ctrl.Result{}
+			if failure.Attempts > 0 {
+				// A retry was due and its own requeue has been used up, so schedule another look.
+				// A first attempt held by the budget waits for the next event or resync, as it
+				// always has.
+				held.RequeueAfter = enrichBudgetRecheck
+			}
+			return held, true, r.markEnrichPending(ctx, finding, failure)
 		}
 	}
 
