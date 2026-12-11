@@ -4,7 +4,11 @@
 // actual proof the abstraction holds (see docs/design.md's delivery slices).
 package llm
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"io"
+)
 
 // Request is the deterministic facts about one Finding, and nothing else - the narrowest input
 // that can produce an informed enrichment. No raw signal payloads, no other Findings' data, no
@@ -18,10 +22,40 @@ type Request struct {
 	Name     string
 }
 
-// MaxHypotheses is how many hypotheses a Finding keeps. Backend schemas use it; their prompts still
-// say "1-3" in text, so change those too if this changes. internal/controller enforces it, since not every backend's structured output can
-// (Anthropic's rejects maxItems outright).
+// MaxHypotheses is how many hypotheses a Finding keeps. Backend schemas and prompts both use it.
+// internal/controller enforces it, since not every backend's structured output can (Anthropic's
+// rejects maxItems outright).
 const MaxHypotheses = 3
+
+// MaxCauseBytes and MaxRationaleBytes bound a hypothesis's free-text fields. internal/controller
+// truncates to them, so a backend that returns very large strings cannot push the Finding past the
+// API server's object size limit, which would fail the status update and requeue into another paid
+// call. The model is not told these limits, so they are set well above a normal answer (a
+// sentence and a paragraph or two) to act as a ceiling on runaway output without cutting ordinary
+// text. Three hypotheses at the limit come to under 30 KB.
+const (
+	MaxCauseBytes     = 1024
+	MaxRationaleBytes = 8192
+)
+
+// MaxResponseBytes bounds how much of a backend's HTTP response a client reads. The text limits
+// above only apply once a response has been read and parsed, so without this a backend that
+// streams an enormous body could exhaust the manager's memory first. A real enrichment response
+// is a few kilobytes.
+const MaxResponseBytes = 1 << 20
+
+// ReadResponse reads a backend's response body, and fails if it is larger than MaxResponseBytes
+// instead of buffering it.
+func ReadResponse(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, MaxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > MaxResponseBytes {
+		return nil, fmt.Errorf("response is larger than %d bytes", MaxResponseBytes)
+	}
+	return body, nil
+}
 
 // Hypothesis is one possible explanation for a Finding, with the model's own confidence in it.
 // A Response never carries a single asserted cause - only ranked hypotheses (docs/design.md

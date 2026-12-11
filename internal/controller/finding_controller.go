@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -195,7 +196,11 @@ func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		metrics.LLMCallsTotal.WithLabelValues("success").Inc()
 		metrics.RecordLLMTokens(resp.Usage.Provider, resp.Usage.InputTokens, resp.Usage.OutputTokens)
 
-		hypotheses := toHypotheses(resp.Hypotheses)
+		hypotheses, truncated := toHypotheses(resp.Hypotheses)
+		if truncated {
+			log.Info("cut an LLM hypothesis's cause or rationale to the size limit",
+				"causeLimitBytes", llm.MaxCauseBytes, "rationaleLimitBytes", llm.MaxRationaleBytes)
+		}
 		if len(hypotheses) < len(resp.Hypotheses) {
 			log.Info("kept fewer LLM hypotheses than returned: over the cap, confidence outside [0, 1], or an invalid first entry",
 				"returned", len(resp.Hypotheses), "kept", len(hypotheses), "cap", llm.MaxHypotheses)
@@ -357,13 +362,17 @@ func (r *FindingReconciler) markPullRequestFingerprintAttempted(ctx context.Cont
 // accepts, so one bad value cannot get the whole status update rejected and requeued, paying for the same bad
 // answer on every retry. An entry with confidence outside [0, 1] is dropped rather than clamped (a
 // clamp would turn a malformed answer into a confident one), and at most llm.MaxHypotheses are
-// kept. The exception is the first entry: tryProposePullRequest decides from Hypotheses[0] alone,
+// kept. Cause and Rationale are cut to llm.MaxCauseBytes and llm.MaxRationaleBytes for the same
+// reason: an oversized object fails the status update too. That limit is enforced here only, the
+// CRD schema has no maxLength for either field. The second return value reports whether any text
+// was cut. The exception is the first entry: tryProposePullRequest decides from Hypotheses[0] alone,
 // so if the model's own first choice is invalid nothing is kept, rather than promoting a
 // lower-ranked entry into the deciding slot.
-func toHypotheses(in []llm.Hypothesis) []candorv1alpha1.Hypothesis {
+func toHypotheses(in []llm.Hypothesis) ([]candorv1alpha1.Hypothesis, bool) {
 	out := make([]candorv1alpha1.Hypothesis, 0, llm.MaxHypotheses)
+	truncated := false
 	if len(in) > 0 && !validConfidence(in[0].Confidence) {
-		return out
+		return out, truncated
 	}
 	for _, h := range in {
 		if len(out) == llm.MaxHypotheses {
@@ -372,14 +381,41 @@ func toHypotheses(in []llm.Hypothesis) []candorv1alpha1.Hypothesis {
 		if !validConfidence(h.Confidence) {
 			continue
 		}
+		if len(h.Cause) > llm.MaxCauseBytes || len(h.Rationale) > llm.MaxRationaleBytes {
+			truncated = true
+		}
 		out = append(out, candorv1alpha1.Hypothesis{
-			Cause:             h.Cause,
+			Cause:             truncateText(h.Cause, llm.MaxCauseBytes),
 			Confidence:        int32(math.Round(h.Confidence * 100)),
-			Rationale:         h.Rationale,
+			Rationale:         truncateText(h.Rationale, llm.MaxRationaleBytes),
 			RecommendedAction: sanitizeRecommendedAction(h.RecommendedAction),
 		})
 	}
-	return out
+	return out, truncated
+}
+
+// truncatedSuffix marks text that truncateText cut, so a reader can tell it from a complete answer.
+const truncatedSuffix = "..."
+
+// truncateText returns s cut to at most maxBytes bytes, suffix included, without splitting a
+// UTF-8 character. Text already within the limit is returned unchanged. A limit too small to hold
+// the suffix gets the cut text with no suffix.
+func truncateText(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	suffix := truncatedSuffix
+	if maxBytes < len(suffix) {
+		suffix = ""
+	}
+	cut := max(maxBytes-len(suffix), 0)
+	// A character is at most utf8.UTFMax bytes, so a cut inside one is at most UTFMax-1 bytes past
+	// its start. Backing off no further than that keeps text that is not valid UTF-8 from being
+	// discarded wholesale.
+	for back := 0; back < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(s[cut]); back++ {
+		cut--
+	}
+	return s[:cut] + suffix
 }
 
 // validConfidence also rejects NaN, which fails both comparisons.
