@@ -143,9 +143,20 @@ func longestBacktickRun(s string) int {
 
 // codeBlock wraps untrusted text in a fenced code block whose fence is longer than any run of
 // backticks in the text, so nothing in the text can close it. Carriage returns are dropped: a
-// bare one is a line ending in markdown, and the block is meant to hold the text as written.
+// bare one is a line ending in markdown.
 func codeBlock(s string) string {
 	s = strings.ReplaceAll(s, "\r", "")
+	// GitLab runs a line that starts with a slash as a quick action (/approve, /merge, /assign)
+	// when a merge request is created, as the token's user. It is documented to skip code blocks,
+	// but that is not something to rest on for text an attacker controls, so such a line gets a
+	// visible backslash in front and is no longer a command wherever it ends up.
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "/") {
+			lines[i] = `\` + line
+		}
+	}
+	s = strings.Join(lines, "\n")
 	fence := strings.Repeat("`", max(3, longestBacktickRun(s)+1))
 	return fence + "text\n" + s + "\n" + fence
 }

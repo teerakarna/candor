@@ -308,3 +308,22 @@ func TestCodeSpan(t *testing.T) {
 		}
 	}
 }
+
+func TestPrBody_NoLineOfUntrustedTextStartsWithASlash(t *testing.T) {
+	const hostile = "/approve\n  /merge\n```\n/assign @octocat\r\n\t/close"
+	fix := Fix{Repository: "/label ~x", CurrentTag: "/approve", NewTag: "v2"}
+	finding := testFinding("VulnerabilityReport", testRefName)
+	finding.Spec.Summary = hostile
+	finding.Status.Hypotheses = []candorv1alpha1.Hypothesis{{Cause: hostile, Confidence: 80, Rationale: hostile}}
+
+	body := prBody(fix, finding)
+
+	for line := range strings.SplitSeq(body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "/") {
+			t.Errorf("line %q starts with a slash, which GitLab reads as a quick action. Body:\n%s", line, body)
+		}
+	}
+	if !strings.Contains(body, `\/approve`) {
+		t.Errorf("the text should still be there, marked rather than dropped. Body:\n%s", body)
+	}
+}
