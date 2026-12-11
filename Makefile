@@ -99,7 +99,9 @@ cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 # apply a sample, and watch it work, the same environment README's own dev-cluster instructions
 # assume but without hand-running each step yourself.
 DEV_KIND_CLUSTER ?= candor-dev
-DEV_IMG ?= candor-dev:latest
+# Not "latest": for that tag Kubernetes defaults imagePullPolicy to Always, so the kubelet tries a
+# registry pull and never uses the image loaded into Kind below (issue #202).
+DEV_IMG ?= candor-dev:dev
 
 .PHONY: dev-up
 dev-up: manifests generate ## Stand up (or reuse) a persistent local Kind cluster with Candor built and deployed. Safe to re-run after code changes to rebuild and redeploy.
@@ -120,6 +122,10 @@ dev-up: manifests generate ## Stand up (or reuse) a persistent local Kind cluste
 	$(MAKE) docker-build IMG=$(DEV_IMG)
 	$(KIND) load docker-image $(DEV_IMG) --name $(DEV_KIND_CLUSTER)
 	$(MAKE) deploy IMG=$(DEV_IMG)
+	@# The tag does not change between runs, so the Deployment does not either: restart it to pick
+	@# up the image just loaded, and fail here if the manager does not come up.
+	"$(KUBECTL)" -n candor-system rollout restart deployment/candor-controller-manager
+	"$(KUBECTL)" -n candor-system rollout status deployment/candor-controller-manager --timeout=180s
 	@echo ""
 	@echo "Candor is deployed to Kind cluster '$(DEV_KIND_CLUSTER)' (context kind-$(DEV_KIND_CLUSTER))."
 	@echo "  kubectl get pods -n candor-system"
