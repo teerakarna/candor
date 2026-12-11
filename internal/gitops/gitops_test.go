@@ -180,7 +180,9 @@ func TestPrBody_IncludesVerificationNoticeAndTraceability(t *testing.T) {
 	for _, want := range []string{
 		"CVE-2024-XXXXX in libfoo",
 		"Bumps `ghcr.io/foo/bar` from `v1.0.0` to `v1.0.1`.",
-		"outdated libfoo",
+		"Cause: outdated libfoo",
+		"Rationale: CVE fixed in a newer release",
+		"1. 80% confidence",
 		"verified after merge",
 		"Resolved or Recurred",
 		testNamespace + "/finding",
@@ -200,5 +202,109 @@ func TestPrBody_NoFingerprint_FallsBackCleanly(t *testing.T) {
 
 	if !strings.Contains(body, "fingerprint `unknown`") {
 		t.Errorf("prBody() with no fingerprint set should fall back to the same \"unknown\" label shortFingerprint uses elsewhere, got:\n%s", body)
+	}
+}
+
+// outsideCode returns the parts of a markdown document that are not inside a fenced code block or
+// an inline code span, using the same rules a renderer does: a fence closes only on a line of at
+// least as many backticks, a span only on a run of exactly as many.
+func outsideCode(t *testing.T, body string) string {
+	t.Helper()
+	var out strings.Builder
+	fence := 0
+	for line := range strings.SplitSeq(body, "\n") {
+		trimmed := strings.TrimLeft(line, " ")
+		ticks := len(trimmed) - len(strings.TrimLeft(trimmed, "`"))
+		if fence > 0 {
+			if ticks >= fence && strings.TrimSpace(trimmed[ticks:]) == "" {
+				fence = 0
+			}
+			continue
+		}
+		if ticks >= 3 && !strings.Contains(trimmed[ticks:], "`") {
+			fence = ticks
+			continue
+		}
+		for i := 0; i < len(line); {
+			if line[i] != '`' {
+				out.WriteByte(line[i])
+				i++
+				continue
+			}
+			n := 0
+			for i+n < len(line) && line[i+n] == '`' {
+				n++
+			}
+			rest := line[i+n:]
+			end := -1
+			for j := 0; j < len(rest); {
+				if rest[j] != '`' {
+					j++
+					continue
+				}
+				m := 0
+				for j+m < len(rest) && rest[j+m] == '`' {
+					m++
+				}
+				if m == n {
+					end = j
+					break
+				}
+				j += m
+			}
+			if end < 0 {
+				out.WriteString(line[i : i+n])
+				i += n
+				continue
+			}
+			i += n + end + n
+		}
+		out.WriteByte('\n')
+	}
+	if fence > 0 {
+		t.Errorf("a code fence is left open at the end of the body:\n%s", body)
+	}
+	return out.String()
+}
+
+func TestPrBody_UntrustedTextDoesNotRenderAsMarkup(t *testing.T) {
+	const hostile = "see ```\n@octocat [click](https://evil.example) ![x](https://evil.example/i.png) **bold** `` ` ````\n\n# heading\r\n<img src=x>"
+	fix := Fix{Repository: "ghcr.io/foo/bar` @octocat [a](https://evil.example)\n\n# h", CurrentTag: "`v1`", NewTag: "v2``"}
+	finding := testFinding("VulnerabilityReport", testRefName)
+	finding.Spec.Summary = hostile
+	finding.Status.Fingerprint = "abcdef0123456789abcdef0123456789"
+	finding.Status.Hypotheses = []candorv1alpha1.Hypothesis{
+		{Cause: hostile, Confidence: 80, Rationale: hostile},
+		{Cause: "ends inside a fence ```", Confidence: 20, Rationale: "~~~\n```"},
+	}
+
+	body := prBody(fix, finding)
+	rendered := outsideCode(t, body)
+
+	for _, markup := range []string{"@octocat", "evil.example", "**bold**", "# h", "<img", "~~~"} {
+		if strings.Contains(rendered, markup) {
+			t.Errorf("%q is outside any code block or span, so it would render as markup. Outside code:\n%s\nBody:\n%s", markup, rendered, body)
+		}
+	}
+	// What Candor itself writes after the untrusted text still renders.
+	for _, want := range []string{"verified after merge", "[Candor](https://github.com/teerakarna/candor)", "2. 20% confidence"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("%q should be outside code, as Candor's own text. Outside code:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestCodeSpan(t *testing.T) {
+	for in, want := range map[string]string{
+		"v9.9.9": "`v9.9.9`",
+		"a`b":    "``a`b``",
+		"`v1`":   "`` `v1` ``",
+		"a\n\nb": "`a b`",
+		"":       "` `",
+		"v2``":   "``` v2`` ```",
+	} {
+		if got := codeSpan(in); got != want {
+			t.Errorf("codeSpan(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
