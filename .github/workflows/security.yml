@@ -18,6 +18,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with:
+          # The action defaults go-version-input to "stable", and setup-go then ignores
+          # go-version-file. Emptying it makes the scan use the Go version in go.mod, which is the
+          # one the image is built with, so a standard library finding in it is not hidden.
+          go-version-input: ""
           go-version-file: go.mod
 
   trivy-config:
