@@ -113,19 +113,30 @@ func TestEnrich_APIError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for a 429 response")
 	}
+	// Nothing was billed, so this must stay on the retry-forever path.
+	if llm.IsUnusableAnswer(err) {
+		t.Errorf("a 429 is marked as an unusable answer: %v", err)
+	}
 }
 
 func TestEnrich_MalformedResponse(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "application/json")
-		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"not valid json"}]}`))
+		_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"not valid json"}],"usage":{"input_tokens":40,"output_tokens":7}}`))
 	}))
 	defer srv.Close()
 
 	c := New("test-key", WithBaseURL(srv.URL))
-	_, err := c.Enrich(context.Background(), llm.Request{Provider: testProvider, Severity: testSeverity, Summary: "s", Kind: testKind, Name: testName})
+	resp, err := c.Enrich(context.Background(), llm.Request{Provider: testProvider, Severity: testSeverity, Summary: "s", Kind: testKind, Name: testName})
 	if err == nil {
 		t.Fatal("expected an error when the structured output isn't valid JSON")
+	}
+	if !llm.IsUnusableAnswer(err) {
+		t.Errorf("error %v is not marked as an unusable answer, so it would be retried without limit", err)
+	}
+	// The model answered, so the call still reports what it used.
+	if resp.Usage.InputTokens != 40 || resp.Usage.OutputTokens != 7 || resp.Usage.Provider == "" {
+		t.Errorf("usage on a failed call = %+v, want 40 in and 7 out", resp.Usage)
 	}
 }
 
@@ -286,5 +297,32 @@ func TestBuildPromptUsesMaxHypotheses(t *testing.T) {
 	}
 	if strings.Contains(got, "%!") {
 		t.Errorf("prompt has a formatting error: %s", got)
+	}
+}
+
+// Something that is not the model answering 200 (a proxy's error page, a gateway's own JSON, a
+// wrong address) must stay a plain error, which retries until it is fixed, and not use up the
+// Finding's attempts.
+func TestEnrich_NonProviderReplyIsNotAnUnusableAnswer(t *testing.T) {
+	for name, body := range map[string]string{
+		"html page":       "<html><body>Bad gateway</body></html>",
+		"json error body": `{"error":{"type":"upstream","message":"no route"}}`,
+		"unrelated json":  `{"status":"ok"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+
+			c := New("test-key", WithBaseURL(srv.URL))
+			_, err := c.Enrich(context.Background(), llm.Request{Provider: testProvider, Kind: testKind, Name: testName})
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			if llm.IsUnusableAnswer(err) {
+				t.Errorf("marked as an unusable answer: %v", err)
+			}
+		})
 	}
 }

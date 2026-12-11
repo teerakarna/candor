@@ -113,6 +113,25 @@ type Hypothesis struct {
 	RecommendedAction string `json:"recommendedAction,omitempty"`
 }
 
+// EnrichmentFailure counts the LLM enrichment calls for one fingerprint whose answer could not be
+// used. A call that got no answer at all (the provider was down, rate limited, or rejected the
+// key) is not counted here: it is retried with backoff and never given up on.
+type EnrichmentFailure struct {
+	// fingerprint is the Finding's Fingerprint the counted calls were made for.
+	// +required
+	Fingerprint string `json:"fingerprint"`
+
+	// attempts is how many enrichment calls for this fingerprint returned an unusable answer.
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	Attempts int32 `json:"attempts"`
+
+	// lastAttemptTime is when the most recent counted call ended. The next attempt waits a fixed
+	// delay after it.
+	// +required
+	LastAttemptTime metav1.Time `json:"lastAttemptTime"`
+}
+
 // FindingStatus defines the observed state of Finding.
 type FindingStatus struct {
 	// fingerprint is a content-addressed hash of this Finding's current spec, recomputed every
@@ -172,6 +191,16 @@ type FindingStatus struct {
 	// on a later reconcile rather than being given up on permanently.
 	// +optional
 	ProposedPullRequestFingerprint string `json:"proposedPullRequestFingerprint,omitempty"`
+
+	// enrichmentFailure records LLM enrichment calls for the current Fingerprint whose answer could
+	// not be used (cut off, malformed, too large). Each of those was billed, so it is what bounds
+	// retries: after a few for one fingerprint the controller asks at most once a day, and after a
+	// fixed total not at all until the content changes. Removing this field by hand gives the
+	// fingerprint a fresh set of attempts. Absent when the last call succeeded or no answer has been unusable; it says nothing
+	// about calls that got no answer at all, which are not counted. A record for an older
+	// Fingerprint no longer counts, so new content always gets a fresh set of attempts.
+	// +optional
+	EnrichmentFailure *EnrichmentFailure `json:"enrichmentFailure,omitempty"`
 
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file

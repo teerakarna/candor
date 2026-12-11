@@ -53,10 +53,16 @@ type countingLLM struct {
 	calls atomic.Int32
 	resp  llm.Response
 	err   error
+	// onCall, if set, runs during each call: a test uses it to change the Finding while the
+	// reconciler is waiting on the model.
+	onCall func()
 }
 
 func (f *countingLLM) Enrich(ctx context.Context, req llm.Request) (llm.Response, error) {
 	f.calls.Add(1)
+	if f.onCall != nil {
+		f.onCall()
+	}
 	return f.resp, f.err
 }
 

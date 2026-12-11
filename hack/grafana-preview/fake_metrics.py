@@ -31,8 +31,8 @@ findings = {
 }
 
 state = {
-    "llm_calls": {"success": 42, "error": 0},
-    "skipped": {"not_needed": 850, "no_llm_configured": 0, "budget_exhausted": 12, "suppressed": 30},
+    "llm_calls": {"success": 42, "empty": 0, "invalid": 0, "error": 0},
+    "skipped": {"not_needed": 850, "no_llm_configured": 0, "budget_exhausted": 12, "suppressed": 30, "retries_exhausted": 0},
     "tokens": {"input": 37800, "output": 9200},
     "pull_requests": {"success": 6, "error": 0, "no_mechanical_fix": 9, "budget_exhausted": 0},
     "webhook_sends": {"success": 20, "error": 0, "dropped": 0},
@@ -54,6 +54,10 @@ def tick():
                 state["tokens"]["output"] += random.randint(150, 300)
             if random.random() < 0.0002:
                 state["llm_calls"]["error"] += 1
+            if random.random() < 0.0002:
+                state["llm_calls"]["empty"] += 1
+            if random.random() < 0.0002:
+                state["llm_calls"]["invalid"] += 1
             if random.random() < 0.08:
                 state["pull_requests"]["success"] += 1
             if random.random() < 0.001:
@@ -92,7 +96,7 @@ def render():
     with lock:
         lines = []
 
-        lines.append("# HELP candor_llm_calls_total Total LLM enrichment calls made, by result (success|error).")
+        lines.append("# HELP candor_llm_calls_total Total LLM enrichment calls made, by result (success|empty|invalid|error).")
         lines.append("# TYPE candor_llm_calls_total counter")
         for result, value in state["llm_calls"].items():
             lines.append(f'candor_llm_calls_total{{result="{result}"}} {value}')
@@ -107,7 +111,7 @@ def render():
 
         lines.append(
             "# HELP candor_enrichment_skipped_total Total times enrichment was skipped without "
-            "calling the LLM, by reason (not_needed|no_llm_configured|budget_exhausted|suppressed)."
+            "calling the LLM, by reason (not_needed|no_llm_configured|budget_exhausted|suppressed|retries_exhausted)."
         )
         lines.append("# TYPE candor_enrichment_skipped_total counter")
         for reason, value in state["skipped"].items():

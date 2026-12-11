@@ -19,9 +19,10 @@ what's done.
 
 **What sets Candor apart:**
 
-- **Bounded LLM cost, by construction** — an LLM call happens once per distinct cluster-state
-  fingerprint, ever, not once per reconcile. A hard budget ceiling degrades to deterministic-only
-  findings on exhaustion rather than silently spending past it.
+- **Bounded LLM cost, by construction** - an LLM call happens once per distinct cluster-state
+  fingerprint, not once per reconcile. If the model's answer cannot be used, it is asked again a
+  fixed, small number of times and then not until the content changes. A hard budget ceiling
+  degrades to deterministic-only findings on exhaustion rather than silently spending past it.
 - **GitOps-native remediation** — the default write path is a pull request against your GitOps
   repo, never a direct cluster mutation.
 - **Published accuracy** — every finding is re-checked automatically, and its outcome (resolved,

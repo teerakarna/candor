@@ -22,19 +22,21 @@ const labelSeverity = "severity"
 const labelResult = "result"
 
 var (
-	// LLMCallsTotal counts real LLM enrichment calls, by result. This is the number the whole
+	// LLMCallsTotal counts real LLM enrichment calls, by result: success, empty (a well-formed
+	// answer with no usable hypothesis in it), invalid (an answer that could not be parsed or was
+	// cut off, still billed) or error (no answer at all). This is the number the whole
 	// fingerprint/budget mechanism exists to keep small - watch this alongside
 	// EnrichmentSkippedTotal to see the ratio directly.
 	LLMCallsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "candor_llm_calls_total",
-		Help: "Total LLM enrichment calls made, by result (success|error).",
+		Help: "Total LLM enrichment calls made, by result (success|empty|invalid|error).",
 	}, []string{labelResult})
 
 	// LLMTokensTotal counts the tokens LLM calls actually used, as reported by the provider, by
 	// provider and direction (input|output). A call count says how often Candor leaned on the AI;
 	// tokens are what hosted providers bill by, so this is the closest measure of cost the operator
-	// can publish without knowing anyone's price. Counted only on a successful call, and only when
-	// the provider reported a count.
+	// can publish without knowing anyone's price. Counted whenever the provider reported a count,
+	// including on a call that then failed (a truncated or malformed answer is still billed).
 	LLMTokensTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "candor_llm_tokens_total",
 		Help: "Total tokens used by LLM enrichment calls, as reported by the provider, by provider and direction (input|output).",
@@ -45,7 +47,7 @@ var (
 	// ratio is the direct, visible proof of docs/design.md pillar 2.
 	EnrichmentSkippedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "candor_enrichment_skipped_total",
-		Help: "Total times enrichment was skipped without calling the LLM, by reason (not_needed|no_llm_configured|budget_exhausted|suppressed).",
+		Help: "Total times enrichment was skipped without calling the LLM, by reason (not_needed|no_llm_configured|budget_exhausted|suppressed|retries_exhausted).",
 	}, []string{"reason"})
 
 	// PullRequestsTotal counts every ProposePullRequest decision point that follows a

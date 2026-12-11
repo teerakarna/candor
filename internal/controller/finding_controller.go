@@ -20,13 +20,16 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,9 +48,66 @@ import (
 // matches its current fingerprint (see internal/signal.FindActiveSuppression).
 const conditionSuppressed = "Suppressed"
 
+// conditionEnriched reports the outcome of the last LLM enrichment attempt, so "the model gave
+// nothing usable" and "the call keeps failing" are visible on the Finding and not only in a log.
+const (
+	conditionEnriched        = "Enriched"
+	reasonEnriched           = "Enriched"
+	reasonNoUsableHypotheses = "NoUsableHypotheses"
+	reasonEnrichmentError    = "EnrichmentError"
+	reasonRetryingDaily      = "RetryingDaily"
+	reasonRetriesExhausted   = "RetriesExhausted"
+	reasonPending            = "Pending"
+)
+
+// maxEnrichAttempts is how many unusable answers one fingerprint gets in quick succession. After
+// that the controller asks at most once per enrichCooldown, up to maxEnrichAttemptsTotal. An unusable answer (truncated,
+// malformed) was still generated and billed, and asking again often produces the same one, so
+// these are bounded per fingerprint and not left to the requeue backoff, which settles at a call
+// every few minutes for ever. A changed fingerprint starts again from zero. A call that never
+// produced an answer (the provider is down, rate limited, or the key is
+// wrong) is not counted: it was not billed, and it must keep retrying so enrichment recovers on
+// its own when the provider does.
+const maxEnrichAttempts = 3
+
+// enrichRetryDelays is how long to wait after the first and second failed call. The delay is
+// checked against the time stored on the Finding, since writing the failure to its status
+// triggers an immediate reconcile that a requeue delay alone would not hold back.
+var enrichRetryDelays = [maxEnrichAttempts - 1]time.Duration{time.Minute, 5 * time.Minute}
+
+// enrichCooldown is the wait between attempts once maxEnrichAttempts have failed. Not giving up
+// for good matters when the cause was the environment and has since been fixed (a wrong model
+// host, a model that could not produce the schema): the Finding then recovers within a day with
+// nobody having to reset it. The price is at most one billed call per stuck Finding per day, up
+// to maxEnrichAttemptsTotal.
+const enrichCooldown = 24 * time.Hour
+
+// maxEnrichAttemptsTotal is the most unusable answers one fingerprint is ever billed for: the
+// quick attempts plus a week of daily ones. After that the model is not asked again until the
+// content changes, so the spend on content that can never be enriched is bounded and not merely
+// slow. Clearing status.enrichmentFailure by hand gives a fingerprint a fresh set.
+const maxEnrichAttemptsTotal = maxEnrichAttempts + 7
+
+// enrichBudgetRecheck is how soon a Finding with a retry due is looked at again when the budget
+// held that retry back.
+const enrichBudgetRecheck = time.Hour
+
+// enrichRetryDelay is how long to wait after the given number of unusable answers.
+func enrichRetryDelay(attempts int32) time.Duration {
+	if attempts >= maxEnrichAttempts {
+		return enrichCooldown
+	}
+	return enrichRetryDelays[attempts-1]
+}
+
+// maxConditionMessageBytes keeps an error from a backend from filling a condition message.
+const maxConditionMessageBytes = 1024
+
 // FindingReconciler reconciles a Finding object: when its content needs enrichment (see
 // internal/signal.NeedsEnrichment - the gate slice 3 built for exactly this), it calls LLM.Enrich
-// exactly once and records the result. When it doesn't, this is a true no-op - no LLM call, no
+// and records the result: once when the call works, and a bounded number of times
+// (maxEnrichAttemptsTotal, the later ones a day apart) when the model keeps returning an answer
+// that cannot be used. When it doesn't, this is a true no-op - no LLM call, no
 // write. That's the entire cost-accountability claim in one sentence: unchanged content is never
 // re-enriched, no matter how many times this function runs against it.
 type FindingReconciler struct {
@@ -70,6 +130,56 @@ type FindingReconciler struct {
 	// exhaustion, a pull request opened or its own budget exhausted). Required if LLM is set - see
 	// SetupWithManager.
 	Recorder record.EventRecorder
+
+	// Now returns the current time. nil means time.Now; tests set it to step through the retry
+	// delays without waiting.
+	Now func() time.Time
+
+	// enrichMemo remembers, per Finding, the outcome of the last enrichment call this process made
+	// (types.NamespacedName to enrichMemo). The Finding's status is the durable record, but the
+	// next reconcile can read it from a cache that has not caught up with the write, or the write
+	// can fail. Without this, either case would let a second billed call through.
+	enrichMemo sync.Map
+}
+
+// enrichMemo is one Finding's entry in FindingReconciler.enrichMemo: the outcome of the last
+// enrichment call this process made for it, complete enough to write to the Finding again.
+type enrichMemo struct {
+	// uid and fingerprint say which Finding and which content the outcome is for. A memo that
+	// matches neither the Finding's UID nor its current fingerprint is discarded.
+	uid         types.UID
+	fingerprint string
+
+	// settled means the call produced an answer that was accepted, with or without usable
+	// hypotheses, so this fingerprint is done. Otherwise failure counts the unusable answers.
+	settled    bool
+	hypotheses []candorv1alpha1.Hypothesis
+	failure    candorv1alpha1.EnrichmentFailure
+
+	// condition is the Enriched condition that goes with the outcome.
+	condition metav1.Condition
+}
+
+// apply writes the remembered outcome onto finding's status.
+func (m enrichMemo) apply(finding *candorv1alpha1.Finding) {
+	if m.settled {
+		finding.Status.Hypotheses = m.hypotheses
+		finding.Status.EnrichedFingerprint = m.fingerprint
+		finding.Status.EnrichmentFailure = nil
+	} else {
+		failure := m.failure
+		finding.Status.EnrichmentFailure = &failure
+	}
+	condition := m.condition
+	condition.ObservedGeneration = finding.Generation
+	meta.SetStatusCondition(&finding.Status.Conditions, condition)
+}
+
+func (r *FindingReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }
 
 // +kubebuilder:rbac:groups=candor.dev,resources=findings,verbs=get;list;watch;create;update;patch;delete
@@ -93,10 +203,11 @@ type FindingReconciler struct {
 // requeues and logs - the same "fail loud, not silent" posture as every other error path here.
 
 func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	finding := &candorv1alpha1.Finding{}
 	if err := r.Get(ctx, req.NamespacedName, finding); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.enrichMemo.Delete(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -157,60 +268,12 @@ func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if signal.NeedsEnrichment(finding) {
-		if policy != nil {
-			allowed, err := signal.CheckBudget(ctx, r.Client, policy)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if policy.Spec.Budget != nil {
-				metrics.BudgetCallsLimit.WithLabelValues(policy.Namespace, policy.Name).Set(float64(policy.Spec.Budget.MaxCalls))
-				metrics.BudgetCallsUsed.WithLabelValues(policy.Namespace, policy.Name).Set(float64(policy.Status.BudgetCallsUsed))
-			}
-			if !allowed {
-				metrics.EnrichmentSkippedTotal.WithLabelValues("budget_exhausted").Inc()
-				// Emitted every time budget blocks a call, not just on the first transition - the
-				// Kubernetes Events API already coalesces repeated identical (object, reason)
-				// events into one Event with an incrementing count, so this doesn't spam.
-				r.Recorder.Eventf(policy, corev1.EventTypeWarning, "BudgetExhausted",
-					"enrichment for %s/%s skipped - budget exhausted (%d/%d calls this window)",
-					finding.Namespace, finding.Name, policy.Status.BudgetCallsUsed, policy.Spec.Budget.MaxCalls)
-				return ctrl.Result{}, nil
-			}
-		}
-
-		resp, err := r.LLM.Enrich(ctx, llm.Request{
-			Provider: finding.Spec.Source.Provider,
-			Severity: finding.Spec.Severity,
-			Summary:  finding.Spec.Summary,
-			Kind:     finding.Spec.Source.Kind,
-			Name:     finding.Spec.Source.Name,
-		})
-		if err != nil {
-			metrics.LLMCallsTotal.WithLabelValues("error").Inc()
-			// Returned as-is: controller-runtime requeues failed reconciles with its own
-			// exponential backoff, so a transient API error (rate limit, timeout) retries on its
-			// own without this needing to hand-roll that.
-			log.Error(err, "LLM enrichment failed")
-			return ctrl.Result{}, err
-		}
-		metrics.LLMCallsTotal.WithLabelValues("success").Inc()
-		metrics.RecordLLMTokens(resp.Usage.Provider, resp.Usage.InputTokens, resp.Usage.OutputTokens)
-
-		hypotheses, truncated := toHypotheses(resp.Hypotheses)
-		if truncated {
-			log.Info("cut an LLM hypothesis's cause or rationale to the size limit",
-				"causeLimitBytes", llm.MaxCauseBytes, "rationaleLimitBytes", llm.MaxRationaleBytes)
-		}
-		if len(hypotheses) < len(resp.Hypotheses) {
-			log.Info("kept fewer LLM hypotheses than returned: over the cap, confidence outside [0, 1], or an invalid first entry",
-				"returned", len(resp.Hypotheses), "kept", len(hypotheses), "cap", llm.MaxHypotheses)
-		}
-		finding.Status.Hypotheses = hypotheses
-		finding.Status.EnrichedFingerprint = finding.Status.Fingerprint
-		if err := r.Status().Update(ctx, finding); err != nil {
-			return ctrl.Result{}, err
+		if res, stop, err := r.enrichFinding(ctx, req.NamespacedName, finding, policy); stop {
+			return res, err
 		}
 	} else {
+		// The status this process wrote is visible again, so the in-memory copy has done its job.
+		r.enrichMemo.Delete(req.NamespacedName)
 		metrics.EnrichmentSkippedTotal.WithLabelValues("not_needed").Inc()
 	}
 
@@ -219,6 +282,238 @@ func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// enrichFinding makes the LLM call for a Finding whose content needs enrichment, or decides not
+// to, and records the outcome. stop reports that Reconcile should return res and err as they are;
+// when it is false the Finding was enriched and Reconcile carries on.
+func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.NamespacedName, finding *candorv1alpha1.Finding, policy *candorv1alpha1.SignalPolicy) (res ctrl.Result, stop bool, err error) {
+	log := logf.FromContext(ctx)
+
+	// What the Finding's status says about this fingerprint, then what this process remembers.
+	// Memory is ahead of the status when the read is stale or the last write did not land. In
+	// both cases the remembered outcome is written again (a no-op if it is already there) and
+	// the model is not called.
+	var failure candorv1alpha1.EnrichmentFailure
+	if f := finding.Status.EnrichmentFailure; f != nil && f.Fingerprint == finding.Status.Fingerprint {
+		failure = *f
+	}
+	if memo, ok := r.loadEnrichMemo(key, finding); ok {
+		if memo.settled {
+			return ctrl.Result{}, true, r.writeEnrichOutcome(ctx, finding, memo)
+		}
+		if memo.failure.Attempts > failure.Attempts {
+			if err := r.writeEnrichOutcome(ctx, finding, memo); err != nil {
+				return ctrl.Result{}, true, err
+			}
+			failure = memo.failure
+		} else {
+			// The status holds at least what was remembered, so memory has done its job. Dropping
+			// it here also means a record cleared from the status by hand stays cleared.
+			r.enrichMemo.Delete(key)
+		}
+	}
+
+	// Checked before the budget, so a Finding that is waiting for its next attempt, or will get
+	// no more, does not spend a budget unit on a call that is not going to be made.
+	if failure.Attempts > 0 {
+		// Retries stop at the total. They are also not spent on a Finding that has since been
+		// resolved: nobody is waiting on an analysis of it.
+		if failure.Attempts >= maxEnrichAttemptsTotal || finding.Status.VerificationOutcome == signal.VerificationResolved {
+			metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted").Inc()
+			return ctrl.Result{}, true, nil
+		}
+		retryAt := failure.LastAttemptTime.Add(enrichRetryDelay(failure.Attempts))
+		if wait := retryAt.Sub(r.now()); wait > 0 {
+			return ctrl.Result{RequeueAfter: wait}, true, nil
+		}
+	}
+
+	if policy != nil {
+		allowed, err := signal.CheckBudget(ctx, r.Client, policy)
+		if err != nil {
+			return ctrl.Result{}, true, err
+		}
+		if policy.Spec.Budget != nil {
+			metrics.BudgetCallsLimit.WithLabelValues(policy.Namespace, policy.Name).Set(float64(policy.Spec.Budget.MaxCalls))
+			metrics.BudgetCallsUsed.WithLabelValues(policy.Namespace, policy.Name).Set(float64(policy.Status.BudgetCallsUsed))
+		}
+		if !allowed {
+			metrics.EnrichmentSkippedTotal.WithLabelValues("budget_exhausted").Inc()
+			// Emitted every time budget blocks a call, not just on the first transition - the
+			// Kubernetes Events API already coalesces repeated identical (object, reason)
+			// events into one Event with an incrementing count, so this doesn't spam.
+			r.Recorder.Eventf(policy, corev1.EventTypeWarning, "BudgetExhausted",
+				"enrichment for %s/%s skipped - budget exhausted (%d/%d calls this window)",
+				finding.Namespace, finding.Name, policy.Status.BudgetCallsUsed, policy.Spec.Budget.MaxCalls)
+			held := ctrl.Result{}
+			if failure.Attempts > 0 {
+				// A retry was due and its own requeue has been used up, so schedule another look.
+				// A first attempt held by the budget waits for the next event or resync, as it
+				// always has.
+				held.RequeueAfter = enrichBudgetRecheck
+			}
+			return held, true, r.markEnrichPending(ctx, finding, failure)
+		}
+	}
+
+	resp, err := r.LLM.Enrich(ctx, llm.Request{
+		Provider: finding.Spec.Source.Provider,
+		Severity: finding.Spec.Severity,
+		Summary:  finding.Spec.Summary,
+		Kind:     finding.Spec.Source.Kind,
+		Name:     finding.Spec.Source.Name,
+	})
+	// A backend reports usage on a failed call too when it got far enough to know it, so the
+	// token metric does not undercount exactly when calls are going wrong.
+	metrics.RecordLLMTokens(resp.Usage.Provider, resp.Usage.InputTokens, resp.Usage.OutputTokens)
+
+	memo := enrichMemo{uid: finding.UID, fingerprint: finding.Status.Fingerprint}
+	if err != nil {
+		log.Error(err, "LLM enrichment failed")
+		if !llm.IsUnusableAnswer(err) {
+			// No answer came back, so nothing was billed. Returned as-is: controller-runtime
+			// requeues with its own exponential backoff and never gives up, so a rate limit, an
+			// outage or a bad key heals on its own. Nothing is written to the Finding, because a
+			// status write would trigger an immediate reconcile past that backoff.
+			metrics.LLMCallsTotal.WithLabelValues("error").Inc()
+			return ctrl.Result{}, true, err
+		}
+		metrics.LLMCallsTotal.WithLabelValues("invalid").Inc()
+
+		memo.failure = candorv1alpha1.EnrichmentFailure{
+			Fingerprint:     memo.fingerprint,
+			Attempts:        failure.Attempts + 1,
+			LastAttemptTime: metav1.NewTime(r.now()),
+		}
+		memo.condition = metav1.Condition{
+			Type:    conditionEnriched,
+			Status:  metav1.ConditionFalse,
+			Reason:  reasonEnrichmentError,
+			Message: enrichFailureMessage(memo.failure, err),
+		}
+		exhausted := memo.failure.Attempts >= maxEnrichAttemptsTotal
+		switch {
+		case exhausted:
+			memo.condition.Reason = reasonRetriesExhausted
+		case memo.failure.Attempts >= maxEnrichAttempts:
+			memo.condition.Reason = reasonRetryingDaily
+		}
+		// Remembered before the write, so the count holds even if the write fails.
+		r.enrichMemo.Store(key, memo)
+		if err := r.writeEnrichOutcome(ctx, finding, memo); err != nil {
+			return ctrl.Result{}, true, err
+		}
+		if exhausted {
+			r.Recorder.Eventf(finding, corev1.EventTypeWarning, "EnrichmentRetriesExhausted", "%s", memo.condition.Message)
+			return ctrl.Result{}, true, nil
+		}
+		// No error is returned: the retry is scheduled here and must not also go through
+		// controller-runtime's own backoff.
+		return ctrl.Result{RequeueAfter: enrichRetryDelay(memo.failure.Attempts)}, true, nil
+	}
+
+	hypotheses, truncated := toHypotheses(resp.Hypotheses)
+	if truncated {
+		log.Info("cut an LLM hypothesis's cause or rationale to the size limit",
+			"causeLimitBytes", llm.MaxCauseBytes, "rationaleLimitBytes", llm.MaxRationaleBytes)
+	}
+	if len(hypotheses) < len(resp.Hypotheses) {
+		log.Info("kept fewer LLM hypotheses than returned: over the cap, confidence outside [0, 1], or an invalid first entry",
+			"returned", len(resp.Hypotheses), "kept", len(hypotheses), "cap", llm.MaxHypotheses)
+	}
+
+	// An answer with nothing usable in it still settles this fingerprint: asking again would pay
+	// for the same answer. It is recorded as its own result so it can be told apart from an
+	// enrichment that worked.
+	memo.settled = true
+	memo.hypotheses = hypotheses
+	memo.condition = metav1.Condition{
+		Type:    conditionEnriched,
+		Status:  metav1.ConditionTrue,
+		Reason:  reasonEnriched,
+		Message: fmt.Sprintf("The model returned %d usable hypotheses.", len(hypotheses)),
+	}
+	result := "success"
+	if len(hypotheses) == 0 {
+		result = "empty"
+		memo.condition.Status = metav1.ConditionFalse
+		memo.condition.Reason = reasonNoUsableHypotheses
+		memo.condition.Message = fmt.Sprintf("The model returned %d hypotheses and none was usable. "+
+			"It is not asked again until the Finding's content changes.", len(resp.Hypotheses))
+	}
+	metrics.LLMCallsTotal.WithLabelValues(result).Inc()
+
+	// Remembered before the write: if the write fails, the next reconcile writes the same answer
+	// again from memory, and the model is not called a second time for it.
+	r.enrichMemo.Store(key, memo)
+	if err := r.writeEnrichOutcome(ctx, finding, memo); err != nil {
+		return ctrl.Result{}, true, err
+	}
+	// The write returns the Finding as it now is. If its content changed during the call, the
+	// hypotheses just stored are for content it no longer has, and must not drive a pull request:
+	// stop here, and the reconcile that the content change triggers enriches the new content.
+	if signal.NeedsEnrichment(finding) {
+		return ctrl.Result{}, true, nil
+	}
+	return ctrl.Result{}, false, nil
+}
+
+// enrichFailureMessage is the Enriched condition's message after an unusable answer. It gives the
+// next attempt as a time, not a delay, so it still reads correctly hours after it was written.
+func enrichFailureMessage(failure candorv1alpha1.EnrichmentFailure, enrichErr error) string {
+	next := "No further attempt is made until the content changes."
+	if failure.Attempts < maxEnrichAttemptsTotal {
+		next = fmt.Sprintf("The next attempt is not before %s, or when the content changes.",
+			failure.LastAttemptTime.Add(enrichRetryDelay(failure.Attempts)).UTC().Format(time.RFC3339))
+	}
+	return truncateText(fmt.Sprintf("Enrichment call %d of at most %d for this content returned an answer that could not be used. %s %s",
+		failure.Attempts, maxEnrichAttemptsTotal, next, enrichErr), maxConditionMessageBytes)
+}
+
+// loadEnrichMemo returns what this process remembers about enriching finding's current content.
+// A memo for another Finding of the same name (deleted and recreated) or for content the Finding
+// no longer has is discarded.
+func (r *FindingReconciler) loadEnrichMemo(key types.NamespacedName, finding *candorv1alpha1.Finding) (enrichMemo, bool) {
+	v, ok := r.enrichMemo.Load(key)
+	if !ok {
+		return enrichMemo{}, false
+	}
+	memo := v.(enrichMemo)
+	if memo.uid != finding.UID || memo.fingerprint != finding.Status.Fingerprint {
+		r.enrichMemo.Delete(key)
+		return enrichMemo{}, false
+	}
+	return memo, true
+}
+
+// writeEnrichOutcome writes a remembered enrichment outcome to finding's status. It is a patch,
+// not an update: an update fails with a conflict if anything else touched the Finding during the
+// LLM call, and the outcome of a call that was paid for would be lost and bought again. Writing
+// an outcome that is already stored changes nothing.
+func (r *FindingReconciler) writeEnrichOutcome(ctx context.Context, finding *candorv1alpha1.Finding, memo enrichMemo) error {
+	base := finding.DeepCopy()
+	memo.apply(finding)
+	return r.Status().Patch(ctx, finding, client.MergeFrom(base))
+}
+
+// markEnrichPending sets the Enriched condition to Pending when it still describes an attempt on
+// content the Finding no longer has. Called only when a call is being held back: writing it just
+// before a call would trigger an immediate reconcile, and so a second call, if that call failed.
+func (r *FindingReconciler) markEnrichPending(ctx context.Context, finding *candorv1alpha1.Finding, failure candorv1alpha1.EnrichmentFailure) error {
+	c := meta.FindStatusCondition(finding.Status.Conditions, conditionEnriched)
+	if c == nil || c.Reason == reasonPending || failure.Attempts > 0 {
+		return nil
+	}
+	base := finding.DeepCopy()
+	meta.SetStatusCondition(&finding.Status.Conditions, metav1.Condition{
+		Type:               conditionEnriched,
+		Status:             metav1.ConditionUnknown,
+		Reason:             reasonPending,
+		Message:            "The Finding's content changed since the last enrichment attempt, and the new content has not been sent to the model yet.",
+		ObservedGeneration: finding.Generation,
+	})
+	return r.Status().Patch(ctx, finding, client.MergeFrom(base))
 }
 
 // tryProposePullRequest attempts ProposePullRequest for finding's top hypothesis. It is a no-op -
@@ -246,7 +541,7 @@ func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 //
 // Only a real error opening the pull request (or reading its prerequisites) is returned from this
 // function, so the reconcile retries with controller-runtime's own backoff - the same posture as
-// the LLM.Enrich call above.
+// an LLM.Enrich call that never got an answer.
 func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *candorv1alpha1.Finding, policy *candorv1alpha1.SignalPolicy) error {
 	log := logf.FromContext(ctx)
 
