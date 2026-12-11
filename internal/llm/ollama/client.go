@@ -36,6 +36,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -193,26 +194,44 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
+	// A reply that came back with success but is too large or cannot be decoded is an answer that
+	// could not be used: the model ran.
+	answered := httpResp.StatusCode == http.StatusOK
+
 	respBody, err := llm.ReadResponse(httpResp.Body)
 	if err != nil {
-		return llm.Response{}, fmt.Errorf("reading response (status %d): %w", httpResp.StatusCode, err)
+		tooLarge := errors.Is(err, llm.ErrResponseTooLarge)
+		err = fmt.Errorf("reading response (status %d): %w", httpResp.StatusCode, err)
+		// Only an oversized reply counts as an unusable answer. Any other read error is the
+		// connection failing part way, which a retry may well get past.
+		if answered && tooLarge {
+			return llm.Response{}, llm.Unusable(err)
+		}
+		return llm.Response{}, err
 	}
 
 	var resp chatResponse
 	if err := json.Unmarshal(respBody, &resp); err != nil {
-		return llm.Response{}, fmt.Errorf("unmarshaling response (status %d): %w", httpResp.StatusCode, err)
+		err = fmt.Errorf("unmarshaling response (status %d): %w", httpResp.StatusCode, err)
+		if answered {
+			return llm.Response{}, llm.Unusable(err)
+		}
+		return llm.Response{}, err
 	}
 
 	if resp.Error != "" {
 		return llm.Response{}, fmt.Errorf("ollama API error (status %d): %s", httpResp.StatusCode, resp.Error)
 	}
-	if httpResp.StatusCode != http.StatusOK {
+	if !answered {
 		return llm.Response{}, fmt.Errorf("ollama API returned status %d", httpResp.StatusCode)
 	}
 
+	// From here on the model has answered, so a failure still reports usage.
+	usage := llm.Usage{Provider: providerName, InputTokens: resp.PromptEvalCount, OutputTokens: resp.EvalCount}
+
 	var payload2 hypothesesPayload
 	if err := json.Unmarshal([]byte(resp.Message.Content), &payload2); err != nil {
-		return llm.Response{}, fmt.Errorf("parsing structured output: %w", err)
+		return llm.Response{Usage: usage}, llm.Unusable(fmt.Errorf("parsing structured output: %w", err))
 	}
 
 	hypotheses := make([]llm.Hypothesis, 0, len(payload2.Hypotheses))
@@ -227,7 +246,7 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	return llm.Response{
 		Hypotheses: hypotheses,
-		Usage:      llm.Usage{Provider: providerName, InputTokens: resp.PromptEvalCount, OutputTokens: resp.EvalCount},
+		Usage:      usage,
 	}, nil
 }
 

@@ -6,6 +6,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -44,15 +45,19 @@ const (
 // is a few kilobytes.
 const MaxResponseBytes = 1 << 20
 
-// ReadResponse reads a backend's response body, and fails if it is larger than MaxResponseBytes
-// instead of buffering it.
+// ErrResponseTooLarge is what ReadResponse returns for a body over MaxResponseBytes.
+var ErrResponseTooLarge = fmt.Errorf("response is larger than %d bytes", MaxResponseBytes)
+
+// ReadResponse reads a backend's response body, and fails with ErrResponseTooLarge if it is
+// larger than MaxResponseBytes instead of buffering it. Any other error is a failure of the
+// connection while reading.
 func ReadResponse(r io.Reader) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, MaxResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(body) > MaxResponseBytes {
-		return nil, fmt.Errorf("response is larger than %d bytes", MaxResponseBytes)
+		return nil, ErrResponseTooLarge
 	}
 	return body, nil
 }
@@ -94,10 +99,39 @@ type Response struct {
 	Usage      Usage
 }
 
+// UnusableAnswerError marks an Enrich failure where the model did answer, so the call was billed,
+// but the answer could not be used: it was cut off, malformed, or too large to read. The caller
+// retries these only a fixed number of times per fingerprint.
+type UnusableAnswerError struct {
+	Err error
+}
+
+func (e *UnusableAnswerError) Error() string { return e.Err.Error() }
+func (e *UnusableAnswerError) Unwrap() error { return e.Err }
+
+// Unusable wraps err as an UnusableAnswerError.
+func Unusable(err error) error {
+	return &UnusableAnswerError{Err: err}
+}
+
+// IsUnusableAnswer reports whether err is, or wraps, an UnusableAnswerError.
+func IsUnusableAnswer(err error) bool {
+	var u *UnusableAnswerError
+	return errors.As(err, &u)
+}
+
 // Client enriches a Request into a Response. Implementations own their own retry/backoff
-// decisions internally where that matters (e.g. rate limits); a returned error causes the
-// caller (FindingReconciler) to requeue with controller-runtime's own backoff, so implementations
-// don't need to hand-roll that themselves.
+// decisions internally where that matters (e.g. rate limits). What the caller (FindingReconciler)
+// does with a returned error depends on whether the model answered:
+//
+//   - No answer (rate limit, outage, bad key): return a plain error. The caller requeues with
+//     controller-runtime's own backoff and keeps trying, so implementations don't need to hand-roll
+//     that themselves.
+//   - An answer that could not be used: return an UnusableAnswerError (see Unusable), with a
+//     Response carrying the Usage the provider reported, if it reported any. The caller counts
+//     those tokens, and retries only a fixed number of times per fingerprint. A successful reply
+//     that is too large to read or cannot be decoded belongs here. A connection that drops while
+//     the reply is being read does not: that says nothing about the answer, and is a plain error.
 type Client interface {
 	Enrich(ctx context.Context, req Request) (Response, error)
 }

@@ -192,6 +192,36 @@ spec:
                   Spec/Fingerprint. When it differs from Fingerprint, enrichment is needed - see
                   internal/signal.NeedsEnrichment.
                 type: string
+              enrichmentFailure:
+                description: |-
+                  enrichmentFailure records LLM enrichment calls for the current Fingerprint whose answer could
+                  not be used (cut off, malformed, too large). Each of those was billed, so it is what bounds
+                  retries: after a fixed number for one fingerprint the controller stops calling the model for
+                  it. Absent when the last call succeeded or no answer has been unusable; it says nothing
+                  about calls that got no answer at all, which are not counted. A record for an older
+                  Fingerprint no longer counts, so new content always gets a fresh set of attempts.
+                properties:
+                  attempts:
+                    description: attempts is how many enrichment calls for this fingerprint
+                      returned an unusable answer.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  fingerprint:
+                    description: fingerprint is the Finding's Fingerprint the counted
+                      calls were made for.
+                    type: string
+                  lastAttemptTime:
+                    description: |-
+                      lastAttemptTime is when the most recent counted call ended. The next attempt waits a fixed
+                      delay after it.
+                    format: date-time
+                    type: string
+                required:
+                - attempts
+                - fingerprint
+                - lastAttemptTime
+                type: object
               fingerprint:
                 description: |-
                   fingerprint is a content-addressed hash of this Finding's current spec, recomputed every

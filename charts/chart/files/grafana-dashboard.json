@@ -1149,7 +1149,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "sum(increase(candor_enrichment_skipped_total{reason!=\"no_llm_configured\"}[24h])) / (sum(increase(candor_enrichment_skipped_total{reason!=\"no_llm_configured\"}[24h])) + sum(increase(candor_llm_calls_total[24h])))"
+          "expr": "sum(increase(candor_enrichment_skipped_total{reason!~\"no_llm_configured|retries_exhausted\"}[24h])) / (sum(increase(candor_enrichment_skipped_total{reason!~\"no_llm_configured|retries_exhausted\"}[24h])) + sum(increase(candor_llm_calls_total[24h])))"
         }
       ]
     },
@@ -1214,7 +1214,7 @@
           },
           "instant": true,
           "range": false,
-          "expr": "sum(increase(candor_enrichment_skipped_total{reason!=\"no_llm_configured\"}[24h])) * (sum(increase(candor_llm_tokens_total[24h])) / sum(increase(candor_llm_calls_total{result=\"success\"}[24h])))"
+          "expr": "sum(increase(candor_enrichment_skipped_total{reason!~\"no_llm_configured|retries_exhausted\"}[24h])) * (sum(increase(candor_llm_tokens_total[24h])) / sum(increase(candor_llm_calls_total{result!=\"error\"}[24h])))"
         }
       ]
     },
@@ -1524,7 +1524,7 @@
     {
       "id": 11,
       "title": "AI call errors (24h)",
-      "description": "candor_llm_calls_total with result error. Findings that could not be analysed.",
+      "description": "candor_llm_calls_total with result error (no answer) or invalid (an answer that could not be used). Findings that could not be analysed.",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -1583,7 +1583,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "floor(sum(increase(candor_llm_calls_total{result=\"error\"}[24h])) or vector(0))",
+          "expr": "floor(sum(increase(candor_llm_calls_total{result=~\"error|invalid\"}[24h])) or vector(0))",
           "instant": true,
           "range": false
         }
@@ -1673,7 +1673,7 @@
         {
           "id": 2,
           "title": "Why the AI was not called",
-          "description": "candor_enrichment_skipped_total. Each is a finding Candor chose not to send to the AI. Nothing new: same content as an earlier analysis. Suppressed: muted by policy. Budget reached: limit hit. AI not configured: no AI provider set up. Shown per hour.",
+          "description": "candor_enrichment_skipped_total. Each is a finding Candor chose not to send to the AI. Nothing new: same content as an earlier analysis. Suppressed: muted by policy. Budget reached: limit hit. AI not configured: no AI provider set up. Gave up: the AI kept returning an answer that could not be used. Shown per hour.",
           "type": "timeseries",
           "datasource": {
             "type": "prometheus",
@@ -1743,6 +1743,15 @@
               },
               "expr": "sum(rate(candor_enrichment_skipped_total{reason=\"no_llm_configured\"}[5m])) * 3600",
               "legendFormat": "AI not configured"
+            },
+            {
+              "refId": "E",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "expr": "sum(rate(candor_enrichment_skipped_total{reason=\"retries_exhausted\"}[5m])) * 3600",
+              "legendFormat": "Gave up after unusable answers"
             }
           ]
         }
