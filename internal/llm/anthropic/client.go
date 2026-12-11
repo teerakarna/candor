@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -215,9 +214,9 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
-	respBody, err := io.ReadAll(httpResp.Body)
+	respBody, err := llm.ReadResponse(httpResp.Body)
 	if err != nil {
-		return llm.Response{}, fmt.Errorf("reading response: %w", err)
+		return llm.Response{}, fmt.Errorf("reading response (status %d): %w", httpResp.StatusCode, err)
 	}
 
 	var resp messagesResponse
@@ -285,8 +284,8 @@ Finding data:
 - Severity: %s
 - Summary: %s
 
-Provide 1-3 ranked hypotheses for the likely underlying cause. For each, give your genuine confidence (0.0-1.0) - do not inflate confidence to seem more certain than the evidence supports. If multiple causes are plausible, rank them and split confidence accordingly rather than picking one to assert.
+Provide 1-%d ranked hypotheses for the likely underlying cause. For each, give your genuine confidence (0.0-1.0) - do not inflate confidence to seem more certain than the evidence supports. If multiple causes are plausible, rank them and split confidence accordingly rather than picking one to assert.
 
 For each hypothesis, also set recommendedAction to either "Notify" or "ProposePullRequest". Recommend "ProposePullRequest" only when a vulnerability finding names a specific fixed version that would resolve it and you are reasonably confident a mechanical fix applies; recommend "Notify" otherwise, including whenever you are unsure. This is only a recommendation: the system independently verifies a concrete fix exists before acting on it, so err toward "Notify" rather than guessing.`,
-		req.Provider, req.Kind, req.Name, req.Severity, req.Summary)
+		req.Provider, req.Kind, req.Name, req.Severity, req.Summary, llm.MaxHypotheses)
 }
