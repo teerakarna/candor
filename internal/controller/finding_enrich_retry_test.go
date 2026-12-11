@@ -69,7 +69,7 @@ func newRetryHarness(t *testing.T, fakeLLM *countingLLM, objs ...client.Object) 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objs, finding)...).
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}).Build()
 	h := &retryHarness{
-		t: t, c: c, llm: fakeLLM, recorder: record.NewFakeRecorder(10),
+		t: t, c: c, llm: fakeLLM, recorder: record.NewFakeRecorder(100),
 		now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		key: ctrl.Request{NamespacedName: namespacedName(finding)},
 	}
@@ -114,10 +114,9 @@ func (h *retryHarness) wantCondition(status metav1.ConditionStatus, reason strin
 }
 
 // The core of #172: an unusable answer is retried a fixed number of times, with the delays
-// honoured even when the Finding is reconciled again straight away, and then not at all.
+// honoured even when the Finding is reconciled again straight away, and after that once a day.
 func TestFindingReconciler_UnusableAnswer_RetriesAreBoundedAndDelayed(t *testing.T) {
 	h := newRetryHarness(t, unusableAnswer())
-	skippedBefore := testutil.ToFloat64(metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted"))
 	invalidBefore := testutil.ToFloat64(metrics.LLMCallsTotal.WithLabelValues("invalid"))
 
 	// First failure: counted, scheduled, and reported as no error so controller-runtime's own
@@ -151,35 +150,62 @@ func TestFindingReconciler_UnusableAnswer_RetriesAreBoundedAndDelayed(t *testing
 	}
 	h.wantCalls(2)
 
-	// Third failure is the last: no requeue, a condition and an Event saying so.
+	// Third failure is the last quick one: the next is a day away, and a condition and an Event
+	// say so.
 	h.now = h.now.Add(enrichRetryDelays[1])
-	if res := h.reconcile(); res.RequeueAfter != 0 {
-		t.Fatalf("RequeueAfter = %v, want 0 once retries are exhausted", res.RequeueAfter)
+	if res := h.reconcile(); res.RequeueAfter != enrichCooldown {
+		t.Fatalf("RequeueAfter = %v, want %v once the quick retries are used up", res.RequeueAfter, enrichCooldown)
 	}
 	h.wantCalls(maxEnrichAttempts)
-	h.wantCondition(metav1.ConditionFalse, reasonRetriesExhausted)
-	select {
-	case event := <-h.recorder.Events:
-		if !strings.Contains(event, "EnrichmentRetriesExhausted") {
-			t.Errorf("event = %q, want EnrichmentRetriesExhausted", event)
-		}
-	default:
-		t.Fatal("expected an EnrichmentRetriesExhausted event, got none")
-	}
+	h.wantCondition(metav1.ConditionFalse, reasonRetryingDaily)
 
-	// However long it is left and however often it is reconciled, no further call is made.
-	h.now = h.now.Add(30 * 24 * time.Hour)
+	// During the day's wait, however often it is reconciled, no call is made.
+	h.now = h.now.Add(enrichCooldown - time.Minute)
 	for range 5 {
-		if res := h.reconcile(); res.RequeueAfter != 0 {
-			t.Fatalf("RequeueAfter = %v after giving up, want 0", res.RequeueAfter)
+		if res := h.reconcile(); res.RequeueAfter != time.Minute {
+			t.Fatalf("RequeueAfter = %v during the wait, want 1m", res.RequeueAfter)
 		}
 	}
 	h.wantCalls(maxEnrichAttempts)
 	if got := testutil.ToFloat64(metrics.LLMCallsTotal.WithLabelValues("invalid")) - invalidBefore; got != maxEnrichAttempts {
 		t.Errorf("candor_llm_calls_total{result=invalid} increased by %v, want %d", got, maxEnrichAttempts)
 	}
-	if got := testutil.ToFloat64(metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted")) - skippedBefore; got != 5 {
-		t.Errorf("candor_enrichment_skipped_total{reason=retries_exhausted} increased by %v, want 5", got)
+
+	// After the wait there is one more call, and then another day's wait. If the cause has been
+	// fixed in the meantime, that call succeeds and the Finding recovers on its own.
+	h.now = h.now.Add(time.Minute)
+	if res := h.reconcile(); res.RequeueAfter != enrichCooldown {
+		t.Fatalf("RequeueAfter = %v after the daily attempt failed, want %v", res.RequeueAfter, enrichCooldown)
+	}
+	h.wantCalls(maxEnrichAttempts + 1)
+	h.wantCondition(metav1.ConditionFalse, reasonRetryingDaily)
+	h.reconcile()
+	h.wantCalls(maxEnrichAttempts + 1)
+}
+
+// What the daily attempt is for: the cause was the environment, it has been fixed, and the Finding
+// recovers without anyone resetting it.
+func TestFindingReconciler_UnusableAnswer_RecoversAfterCooldown(t *testing.T) {
+	fakeLLM := unusableAnswer()
+	h := newRetryHarness(t, fakeLLM)
+	for i := range maxEnrichAttempts {
+		h.reconcile()
+		if i < len(enrichRetryDelays) {
+			h.now = h.now.Add(enrichRetryDelays[i])
+		}
+	}
+	h.wantCalls(maxEnrichAttempts)
+	h.wantCondition(metav1.ConditionFalse, reasonRetryingDaily)
+
+	fakeLLM.err = nil
+	fakeLLM.resp = llm.Response{Hypotheses: []llm.Hypothesis{{Cause: testCauseOutdatedImage, Confidence: 0.8, Rationale: "r"}}}
+	h.now = h.now.Add(enrichCooldown)
+	h.reconcile()
+
+	h.wantCalls(maxEnrichAttempts + 1)
+	h.wantCondition(metav1.ConditionTrue, reasonEnriched)
+	if got := h.finding().Status.EnrichmentFailure; got != nil {
+		t.Errorf("EnrichmentFailure = %+v, want nil after recovery", got)
 	}
 }
 
@@ -245,7 +271,7 @@ func TestFindingReconciler_EnrichSucceedsAfterFailure_ClearsTheRecord(t *testing
 	}
 }
 
-// A Finding that is waiting for its retry, or has been given up on, must not use up budget.
+// A Finding that is waiting for its next attempt must not use up budget.
 func TestFindingReconciler_UnusableAnswer_WaitingDoesNotSpendBudget(t *testing.T) {
 	policy := testPolicy(10)
 	h := newRetryHarness(t, unusableAnswer(), policy)
@@ -370,17 +396,24 @@ func TestFindingReconciler_Success_StoredDespiteConcurrentWrite(t *testing.T) {
 // drops the new status field altogether. Either way the limit must still hold.
 func TestFindingReconciler_UnusableAnswer_LimitHoldsWhenStatusIsNotVisible(t *testing.T) {
 	h := newRetryHarness(t, unusableAnswer())
-	for range 10 {
+	for range maxEnrichAttemptsTotal + 5 {
 		h.reconcile()
-		// Undo what the reconciler stored, as a stale read or a pruned field would.
+		// A second reconcile straight away must wait, although the status no longer says why.
+		// Then undo what the reconciler stored, as a stale read or a pruned field would.
 		f := h.finding()
 		f.Status.EnrichmentFailure = nil
 		if err := h.c.Status().Update(context.Background(), f); err != nil {
 			t.Fatal(err)
 		}
-		h.now = h.now.Add(time.Hour)
+		h.reconcile()
+		f = h.finding()
+		f.Status.EnrichmentFailure = nil
+		if err := h.c.Status().Update(context.Background(), f); err != nil {
+			t.Fatal(err)
+		}
+		h.now = h.now.Add(enrichCooldown)
 	}
-	h.wantCalls(maxEnrichAttempts)
+	h.wantCalls(maxEnrichAttemptsTotal)
 }
 
 func TestFindingReconciler_Success_NotRepeatedWhenStatusIsNotVisible(t *testing.T) {
@@ -520,4 +553,77 @@ func TestFindingReconciler_RecreatedFinding_DoesNotInheritTheLimit(t *testing.T)
 
 	h.reconcile()
 	h.wantCalls(maxEnrichAttempts + 1)
+}
+
+// failUntilCooldown drives h through the quick attempts, leaving it at the start of the daily ones.
+func failUntilCooldown(h *retryHarness) {
+	h.t.Helper()
+	for i := range maxEnrichAttempts {
+		h.reconcile()
+		if i < len(enrichRetryDelays) {
+			h.now = h.now.Add(enrichRetryDelays[i])
+		}
+	}
+	h.wantCalls(maxEnrichAttempts)
+}
+
+// The daily attempts are bounded too: content that can never be enriched is paid for a fixed
+// number of times in total, not once a day for ever.
+func TestFindingReconciler_UnusableAnswer_TotalIsCapped(t *testing.T) {
+	h := newRetryHarness(t, unusableAnswer())
+	failUntilCooldown(h)
+	for range 30 {
+		h.now = h.now.Add(enrichCooldown)
+		h.reconcile()
+	}
+	h.wantCalls(maxEnrichAttemptsTotal)
+	skippedBefore := testutil.ToFloat64(metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted"))
+	if res := h.reconcile(); res.RequeueAfter != 0 {
+		t.Errorf("RequeueAfter = %v once the total is reached, want 0", res.RequeueAfter)
+	}
+	if got := testutil.ToFloat64(metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted")) - skippedBefore; got != 1 {
+		t.Errorf("candor_enrichment_skipped_total{reason=retries_exhausted} increased by %v, want 1", got)
+	}
+	h.wantCondition(metav1.ConditionFalse, reasonRetriesExhausted)
+	cond := meta.FindStatusCondition(h.finding().Status.Conditions, conditionEnriched)
+	if !strings.Contains(cond.Message, "No further attempt") {
+		t.Errorf("condition message = %q, want it to say no further attempt is made", cond.Message)
+	}
+	// One Event, when the last attempt is used, not one per failure along the way.
+	if got := len(h.recorder.Events); got != 1 {
+		t.Fatalf("%d events, want 1", got)
+	}
+	if event := <-h.recorder.Events; !strings.Contains(event, "EnrichmentRetriesExhausted") {
+		t.Errorf("event = %q, want EnrichmentRetriesExhausted", event)
+	}
+}
+
+// A retry is not spent on a Finding that has since been resolved, however few attempts it has had.
+func TestFindingReconciler_UnusableAnswer_NoRetryOnceResolved(t *testing.T) {
+	h := newRetryHarness(t, unusableAnswer())
+	h.reconcile()
+
+	f := h.finding()
+	f.Status.VerificationOutcome = signal.VerificationResolved
+	if err := h.c.Status().Update(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(3 * enrichCooldown)
+	if res := h.reconcile(); res.RequeueAfter != 0 {
+		t.Errorf("RequeueAfter = %v for a resolved Finding, want 0", res.RequeueAfter)
+	}
+	h.wantCalls(1)
+}
+
+// A call held back by the budget is looked at again, not left for the next resync.
+func TestFindingReconciler_UnusableAnswer_RetryHeldByBudgetIsRescheduled(t *testing.T) {
+	policy := testPolicy(1)
+	h := newRetryHarness(t, unusableAnswer(), policy)
+	h.reconcile() // uses the one budget unit and fails
+	h.now = h.now.Add(enrichRetryDelays[0])
+
+	if res := h.reconcile(); res.RequeueAfter != enrichBudgetRecheck {
+		t.Fatalf("RequeueAfter = %v with the retry held by budget, want %v", res.RequeueAfter, enrichBudgetRecheck)
+	}
+	h.wantCalls(1)
 }

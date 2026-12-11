@@ -55,15 +55,17 @@ const (
 	reasonEnriched           = "Enriched"
 	reasonNoUsableHypotheses = "NoUsableHypotheses"
 	reasonEnrichmentError    = "EnrichmentError"
+	reasonRetryingDaily      = "RetryingDaily"
 	reasonRetriesExhausted   = "RetriesExhausted"
 	reasonPending            = "Pending"
 )
 
-// maxEnrichAttempts is how many unusable answers one fingerprint gets before the controller stops
-// calling the model for it. An unusable answer (truncated, malformed) was still generated and
-// billed, and asking again often produces the same one, so these are bounded per fingerprint and
-// not left to the requeue backoff, which never gives up. A changed fingerprint starts again from
-// zero. A call that never produced an answer (the provider is down, rate limited, or the key is
+// maxEnrichAttempts is how many unusable answers one fingerprint gets in quick succession. After
+// that the controller asks at most once per enrichCooldown, up to maxEnrichAttemptsTotal. An unusable answer (truncated,
+// malformed) was still generated and billed, and asking again often produces the same one, so
+// these are bounded per fingerprint and not left to the requeue backoff, which settles at a call
+// every few minutes for ever. A changed fingerprint starts again from zero. A call that never
+// produced an answer (the provider is down, rate limited, or the key is
 // wrong) is not counted: it was not billed, and it must keep retrying so enrichment recovers on
 // its own when the provider does.
 const maxEnrichAttempts = 3
@@ -73,13 +75,39 @@ const maxEnrichAttempts = 3
 // triggers an immediate reconcile that a requeue delay alone would not hold back.
 var enrichRetryDelays = [maxEnrichAttempts - 1]time.Duration{time.Minute, 5 * time.Minute}
 
+// enrichCooldown is the wait between attempts once maxEnrichAttempts have failed. Not giving up
+// for good matters when the cause was the environment and has since been fixed (a wrong model
+// host, a model that could not produce the schema): the Finding then recovers within a day with
+// nobody having to reset it. The price is at most one billed call per stuck Finding per day, up
+// to maxEnrichAttemptsTotal.
+const enrichCooldown = 24 * time.Hour
+
+// maxEnrichAttemptsTotal is the most unusable answers one fingerprint is ever billed for: the
+// quick attempts plus a week of daily ones. After that the model is not asked again until the
+// content changes, so the spend on content that can never be enriched is bounded and not merely
+// slow. Clearing status.enrichmentFailure by hand gives a fingerprint a fresh set.
+const maxEnrichAttemptsTotal = maxEnrichAttempts + 7
+
+// enrichBudgetRecheck is how soon a Finding whose call was held back by the budget is looked at
+// again. Nothing else would bring it back when the budget window resets.
+const enrichBudgetRecheck = time.Hour
+
+// enrichRetryDelay is how long to wait after the given number of unusable answers.
+func enrichRetryDelay(attempts int32) time.Duration {
+	if attempts >= maxEnrichAttempts {
+		return enrichCooldown
+	}
+	return enrichRetryDelays[attempts-1]
+}
+
 // maxConditionMessageBytes keeps an error from a backend from filling a condition message.
 const maxConditionMessageBytes = 1024
 
 // FindingReconciler reconciles a Finding object: when its content needs enrichment (see
 // internal/signal.NeedsEnrichment - the gate slice 3 built for exactly this), it calls LLM.Enrich
-// and records the result: once when the call works, and at most maxEnrichAttempts times when the
-// model keeps returning an answer that cannot be used. When it doesn't, this is a true no-op - no LLM call, no
+// and records the result: once when the call works, and a bounded number of times
+// (maxEnrichAttemptsTotal, the later ones a day apart) when the model keeps returning an answer
+// that cannot be used. When it doesn't, this is a true no-op - no LLM call, no
 // write. That's the entire cost-accountability claim in one sentence: unchanged content is never
 // re-enriched, no matter how many times this function runs against it.
 type FindingReconciler struct {
@@ -286,14 +314,16 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 		}
 	}
 
-	// Checked before the budget, so a Finding that is waiting or has been given up on does not
-	// spend a budget unit on a call that is not going to be made.
-	if failure.Attempts >= maxEnrichAttempts {
-		metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted").Inc()
-		return ctrl.Result{}, true, nil
-	}
+	// Checked before the budget, so a Finding that is waiting for its next attempt, or will get
+	// no more, does not spend a budget unit on a call that is not going to be made.
 	if failure.Attempts > 0 {
-		retryAt := failure.LastAttemptTime.Add(enrichRetryDelays[failure.Attempts-1])
+		// Retries stop at the total. They are also not spent on a Finding that has since been
+		// resolved: nobody is waiting on an analysis of it.
+		if failure.Attempts >= maxEnrichAttemptsTotal || finding.Status.VerificationOutcome == signal.VerificationResolved {
+			metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted").Inc()
+			return ctrl.Result{}, true, nil
+		}
+		retryAt := failure.LastAttemptTime.Add(enrichRetryDelay(failure.Attempts))
 		if wait := retryAt.Sub(r.now()); wait > 0 {
 			return ctrl.Result{RequeueAfter: wait}, true, nil
 		}
@@ -316,7 +346,9 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 			r.Recorder.Eventf(policy, corev1.EventTypeWarning, "BudgetExhausted",
 				"enrichment for %s/%s skipped - budget exhausted (%d/%d calls this window)",
 				finding.Namespace, finding.Name, policy.Status.BudgetCallsUsed, policy.Spec.Budget.MaxCalls)
-			return ctrl.Result{}, true, r.markEnrichPending(ctx, finding, failure)
+			// Looked at again later: nothing else would bring this Finding back when the budget
+			// window resets, short of an unrelated event or the next resync.
+			return ctrl.Result{RequeueAfter: enrichBudgetRecheck}, true, r.markEnrichPending(ctx, finding, failure)
 		}
 	}
 
@@ -350,15 +382,17 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 			LastAttemptTime: metav1.NewTime(r.now()),
 		}
 		memo.condition = metav1.Condition{
-			Type:   conditionEnriched,
-			Status: metav1.ConditionFalse,
-			Reason: reasonEnrichmentError,
-			Message: truncateText(fmt.Sprintf("Enrichment call %d of %d returned an answer that could not be used: %s",
-				memo.failure.Attempts, maxEnrichAttempts, err), maxConditionMessageBytes),
+			Type:    conditionEnriched,
+			Status:  metav1.ConditionFalse,
+			Reason:  reasonEnrichmentError,
+			Message: enrichFailureMessage(memo.failure, err),
 		}
-		exhausted := memo.failure.Attempts >= maxEnrichAttempts
-		if exhausted {
+		exhausted := memo.failure.Attempts >= maxEnrichAttemptsTotal
+		switch {
+		case exhausted:
 			memo.condition.Reason = reasonRetriesExhausted
+		case memo.failure.Attempts >= maxEnrichAttempts:
+			memo.condition.Reason = reasonRetryingDaily
 		}
 		// Remembered before the write, so the count holds even if the write fails.
 		r.enrichMemo.Store(key, memo)
@@ -366,13 +400,12 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 			return ctrl.Result{}, true, err
 		}
 		if exhausted {
-			r.Recorder.Eventf(finding, corev1.EventTypeWarning, "EnrichmentRetriesExhausted",
-				"the model will not be asked again until the Finding's content changes: %s", memo.condition.Message)
+			r.Recorder.Eventf(finding, corev1.EventTypeWarning, "EnrichmentRetriesExhausted", "%s", memo.condition.Message)
 			return ctrl.Result{}, true, nil
 		}
 		// No error is returned: the retry is scheduled here and must not also go through
 		// controller-runtime's own backoff.
-		return ctrl.Result{RequeueAfter: enrichRetryDelays[memo.failure.Attempts-1]}, true, nil
+		return ctrl.Result{RequeueAfter: enrichRetryDelay(memo.failure.Attempts)}, true, nil
 	}
 
 	hypotheses, truncated := toHypotheses(resp.Hypotheses)
@@ -419,6 +452,18 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 		return ctrl.Result{}, true, nil
 	}
 	return ctrl.Result{}, false, nil
+}
+
+// enrichFailureMessage is the Enriched condition's message after an unusable answer. It gives the
+// next attempt as a time, not a delay, so it still reads correctly hours after it was written.
+func enrichFailureMessage(failure candorv1alpha1.EnrichmentFailure, enrichErr error) string {
+	next := "No further attempt is made until the content changes."
+	if failure.Attempts < maxEnrichAttemptsTotal {
+		next = fmt.Sprintf("The next attempt is not before %s, or when the content changes.",
+			failure.LastAttemptTime.Add(enrichRetryDelay(failure.Attempts)).UTC().Format(time.RFC3339))
+	}
+	return truncateText(fmt.Sprintf("Enrichment call %d of at most %d for this content returned an answer that could not be used. %s %s",
+		failure.Attempts, maxEnrichAttemptsTotal, next, enrichErr), maxConditionMessageBytes)
 }
 
 // loadEnrichMemo returns what this process remembers about enriching finding's current content.

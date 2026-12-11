@@ -215,8 +215,8 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
-	// A reply that came back with success but is too large or cannot be decoded is an answer that
-	// could not be used: the model ran and the call is billed.
+	// A reply that came back with success but is too large to read is an answer that could not be
+	// used: the model ran and the call is billed.
 	answered := httpResp.StatusCode == http.StatusOK
 
 	respBody, err := llm.ReadResponse(httpResp.Body)
@@ -233,11 +233,9 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	var resp messagesResponse
 	if err := json.Unmarshal(respBody, &resp); err != nil {
-		err = fmt.Errorf("unmarshaling response (status %d): %w", httpResp.StatusCode, err)
-		if answered {
-			return llm.Response{}, llm.Unusable(err)
-		}
-		return llm.Response{}, err
+		// Not the provider's own reply format, so more likely a proxy or a wrong address than
+		// the model: a plain error, which keeps retrying and recovers when that is fixed.
+		return llm.Response{}, fmt.Errorf("unmarshaling response (status %d): %w", httpResp.StatusCode, err)
 	}
 
 	if !answered {

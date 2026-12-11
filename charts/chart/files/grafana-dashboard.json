@@ -1673,7 +1673,7 @@
         {
           "id": 2,
           "title": "Why the AI was not called",
-          "description": "candor_enrichment_skipped_total. Each is a finding Candor chose not to send to the AI. Nothing new: same content as an earlier analysis. Suppressed: muted by policy. Budget reached: limit hit. AI not configured: no AI provider set up. Gave up: the AI kept returning an answer that could not be used. Shown per hour.",
+          "description": "candor_enrichment_skipped_total. Each is a finding Candor chose not to send to the AI. Nothing new: same content as an earlier analysis. Suppressed: muted by policy. Budget reached: limit hit. AI not configured: no AI provider set up. Gave up: the AI kept returning an answer that could not be used, or the finding was resolved in the meantime, so it is not asked again until the finding changes. Shown per hour.",
           "type": "timeseries",
           "datasource": {
             "type": "prometheus",

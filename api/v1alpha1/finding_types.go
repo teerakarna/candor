@@ -194,8 +194,9 @@ type FindingStatus struct {
 
 	// enrichmentFailure records LLM enrichment calls for the current Fingerprint whose answer could
 	// not be used (cut off, malformed, too large). Each of those was billed, so it is what bounds
-	// retries: after a fixed number for one fingerprint the controller stops calling the model for
-	// it. Absent when the last call succeeded or no answer has been unusable; it says nothing
+	// retries: after a few for one fingerprint the controller asks at most once a day, and after a
+	// fixed total not at all until the content changes. Removing this field by hand gives the
+	// fingerprint a fresh set of attempts. Absent when the last call succeeded or no answer has been unusable; it says nothing
 	// about calls that got no answer at all, which are not counted. A record for an older
 	// Fingerprint no longer counts, so new content always gets a fresh set of attempts.
 	// +optional

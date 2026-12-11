@@ -100,8 +100,9 @@ type Response struct {
 }
 
 // UnusableAnswerError marks an Enrich failure where the model did answer, so the call was billed,
-// but the answer could not be used: it was cut off, malformed, or too large to read. The caller
-// retries these only a fixed number of times per fingerprint.
+// but the answer could not be used: its content was cut off or malformed, or it was too large to
+// read. The caller
+// retries these a bounded number of times per fingerprint.
 type UnusableAnswerError struct {
 	Err error
 }
@@ -129,9 +130,11 @@ func IsUnusableAnswer(err error) bool {
 //     that themselves.
 //   - An answer that could not be used: return an UnusableAnswerError (see Unusable), with a
 //     Response carrying the Usage the provider reported, if it reported any. The caller counts
-//     those tokens, and retries only a fixed number of times per fingerprint. A successful reply
-//     that is too large to read or cannot be decoded belongs here. A connection that drops while
-//     the reply is being read does not: that says nothing about the answer, and is a plain error.
+//     those tokens, and retries a bounded number of times per fingerprint. This is for a reply
+//     that is recognisably the provider's and whose content is cut off or malformed, or that is
+//     too large to read. A connection that drops while the reply is being read, or a successful
+//     reply that is not in the provider's format at all (a proxy's error page), says nothing
+//     about the model's answer and is a plain error.
 type Client interface {
 	Enrich(ctx context.Context, req Request) (Response, error)
 }
