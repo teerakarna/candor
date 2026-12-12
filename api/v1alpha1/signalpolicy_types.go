@@ -197,7 +197,10 @@ type Webhook struct {
 
 // Budget bounds LLM enrichment calls over a rolling window.
 type Budget struct {
-	// maxCalls is the maximum number of LLM enrichment calls allowed within one window.
+	// maxCalls is the maximum number of LLM enrichment calls allowed within one window. A call
+	// that never reached the provider, or that the provider answered with a rate limit or a
+	// fault of its own, is not counted, so an outage of that kind does not use the budget up.
+	// Every other call is, whether or not it produced an answer.
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	MaxCalls int32 `json:"maxCalls"`
