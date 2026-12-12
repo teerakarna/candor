@@ -29,7 +29,7 @@ jobs:
       # replaces this release's body with its own (release.mode: replace in .goreleaser.yaml) -
       # binaries, cosign signing, SBOM, and the verification-instructions footer this project
       # actually wants on every release, none of which release-please's own body carries.
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
         id: release
 
   # The tag above is created with GITHUB_TOKEN, and events from that token do not start other
