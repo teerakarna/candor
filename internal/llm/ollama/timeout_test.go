@@ -71,6 +71,9 @@ func TestEnrich_TimeoutWaitingForTheAnswerIsNotAnUnusableAnswer(t *testing.T) {
 	if llm.IsUnusableAnswer(err) {
 		t.Errorf("error = %v, want a plain error: a model that is loading or busy is an outage, and nothing is billed", err)
 	}
+	if llm.IsNotBilled(err) {
+		t.Errorf("error = %v, want the budget unit kept: the model may have been working on it", err)
+	}
 }
 
 func TestEnrich_TimeoutWhileReadingTheAnswerIsNotAnUnusableAnswer(t *testing.T) {
@@ -105,6 +108,9 @@ func TestEnrich_RequestThatNeverArrivedIsNotAnUnusableAnswer(t *testing.T) {
 	if llm.IsUnusableAnswer(err) {
 		t.Errorf("error = %v, want a plain error: nothing was sent, so nothing was billed", err)
 	}
+	if !llm.IsNotBilled(err) {
+		t.Errorf("error = %v, want it marked as not billed, so the budget unit is given back", err)
+	}
 }
 
 func TestEnrich_TimeoutBeforeTheRequestIsSentIsNotAnUnusableAnswer(t *testing.T) {
@@ -132,6 +138,9 @@ func TestEnrich_TimeoutBeforeTheRequestIsSentIsNotAnUnusableAnswer(t *testing.T)
 	if llm.IsUnusableAnswer(err) {
 		t.Errorf("error = %v, want a plain error: the time limit ran out before anything was sent", err)
 	}
+	if !llm.IsNotBilled(err) {
+		t.Errorf("error = %v, want it marked as not billed, so the budget unit is given back", err)
+	}
 }
 
 func TestEnrich_CallerCancellingIsNotAnUnusableAnswer(t *testing.T) {
@@ -152,4 +161,58 @@ func TestEnrich_CallerCancellingIsNotAnUnusableAnswer(t *testing.T) {
 
 func newTimeoutClient(url string, hc *http.Client) *Client {
 	return New(url, WithHTTPClient(hc))
+}
+
+// droppingServer reads the request and then closes the connection without a response, the way a
+// load balancer drops an idle connection.
+func droppingServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestEnrich_ConnectionDroppedAfterSendIsAPlainError(t *testing.T) {
+	srv := droppingServer(t)
+	c := newTimeoutClient(srv.URL, &http.Client{Timeout: 5 * time.Second})
+
+	_, err := c.Enrich(context.Background(), timeoutTestRequest())
+
+	if err == nil {
+		t.Fatal("Enrich returned no error from a server that drops the connection")
+	}
+	if llm.IsUnusableAnswer(err) || llm.IsNotBilled(err) {
+		t.Errorf("error = %v, want a plain error: not counted against the Finding, and the budget unit is kept", err)
+	}
+}
+
+func TestEnrich_OllamaErrorIsNotBilledAndAProxyErrorIsUnknown(t *testing.T) {
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"server busy, please try again"}`))
+	}))
+	defer ollamaSrv.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = w.Write([]byte("<html>504 Gateway Time-out</html>"))
+	}))
+	defer proxy.Close()
+
+	_, err := newTimeoutClient(ollamaSrv.URL, http.DefaultClient).Enrich(context.Background(), timeoutTestRequest())
+	if !llm.IsNotBilled(err) || llm.IsUnusableAnswer(err) {
+		t.Errorf("Ollama's own 503: error = %v, want it marked as not billed", err)
+	}
+
+	_, err = newTimeoutClient(proxy.URL, http.DefaultClient).Enrich(context.Background(), timeoutTestRequest())
+	if err == nil || llm.IsNotBilled(err) || llm.IsUnusableAnswer(err) {
+		t.Errorf("proxy's 504 page: error = %v, want a plain error: the client cannot tell whether the model was working on it", err)
+	}
 }

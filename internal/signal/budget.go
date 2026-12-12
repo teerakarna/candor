@@ -90,8 +90,8 @@ func CheckBudget(ctx context.Context, c client.Client, policy *candorv1alpha1.Si
 	return allowed, nil
 }
 
-// RefundBudget gives back the unit CheckBudget counted for a call that got no answer: the
-// provider was down, rate limited or unreachable, so nothing was generated and nothing billed.
+// RefundBudget gives back the unit CheckBudget counted for a call that certainly cost nothing:
+// it never reached the provider, or the provider turned it down (llm.NotBilledError).
 // Without it an outage spends a namespace's whole budget on retries, and the Findings that arrive
 // once the provider is back are held until the window resets (issue #200). A nil Budget, or a
 // count already at zero, is a no-op.

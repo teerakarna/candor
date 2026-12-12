@@ -182,7 +182,8 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 		return llm.Response{}, fmt.Errorf("marshaling request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.host+"/api/chat", bytes.NewReader(payload))
+	sendCtx, sent := llm.TrackSent(ctx)
+	httpReq, err := http.NewRequestWithContext(sendCtx, http.MethodPost, c.host+"/api/chat", bytes.NewReader(payload))
 	if err != nil {
 		return llm.Response{}, fmt.Errorf("building request: %w", err)
 	}
@@ -190,10 +191,16 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		// A time limit that runs out here is a plain error, unlike in internal/llm/anthropic: a
-		// self-hosted model bills nothing, and one that is still loading or is busy is an outage
-		// to wait out, not an answer to count against the Finding.
-		return llm.Response{}, fmt.Errorf("calling Ollama API: %w", err)
+		// Unlike in internal/llm/anthropic, a request that was sent and got no response is not an
+		// unusable answer: a self-hosted model bills nothing, and one that is still loading or is
+		// busy is an outage to wait out, not an answer to count against the Finding. It is a
+		// plain error, so it keeps its budget unit, since the model may have been working on it.
+		// One that was never sent cost nothing at all.
+		err = fmt.Errorf("calling Ollama API: %w", err)
+		if !sent() {
+			return llm.Response{}, llm.NotBilled(err)
+		}
+		return llm.Response{}, err
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
@@ -221,7 +228,8 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 	}
 
 	if resp.Error != "" {
-		return llm.Response{}, fmt.Errorf("ollama API error (status %d): %s", httpResp.StatusCode, resp.Error)
+		// Ollama's own error reply: it turned the request down and generated nothing.
+		return llm.Response{}, llm.NotBilled(fmt.Errorf("ollama API error (status %d): %s", httpResp.StatusCode, resp.Error))
 	}
 	if !answered {
 		return llm.Response{}, fmt.Errorf("ollama API returned status %d", httpResp.StatusCode)

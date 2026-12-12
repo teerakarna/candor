@@ -109,6 +109,9 @@ func TestEnrich_RequestThatNeverArrivedIsNotAnUnusableAnswer(t *testing.T) {
 	if llm.IsUnusableAnswer(err) {
 		t.Errorf("error = %v, want a plain error: nothing was sent, so nothing was billed", err)
 	}
+	if !llm.IsNotBilled(err) {
+		t.Errorf("error = %v, want it marked as not billed, so the budget unit is given back", err)
+	}
 }
 
 func TestEnrich_TimeoutBeforeTheRequestIsSentIsNotAnUnusableAnswer(t *testing.T) {
@@ -136,6 +139,9 @@ func TestEnrich_TimeoutBeforeTheRequestIsSentIsNotAnUnusableAnswer(t *testing.T)
 	if llm.IsUnusableAnswer(err) {
 		t.Errorf("error = %v, want a plain error: the time limit ran out before anything was sent", err)
 	}
+	if !llm.IsNotBilled(err) {
+		t.Errorf("error = %v, want it marked as not billed, so the budget unit is given back", err)
+	}
 }
 
 func TestEnrich_CallerCancellingIsNotAnUnusableAnswer(t *testing.T) {
@@ -156,4 +162,61 @@ func TestEnrich_CallerCancellingIsNotAnUnusableAnswer(t *testing.T) {
 
 func newTimeoutClient(url string, hc *http.Client) *Client {
 	return New("test-key", WithBaseURL(url), WithHTTPClient(hc))
+}
+
+// droppingServer reads the request and then closes the connection without a response, the way a
+// load balancer drops an idle connection.
+func droppingServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestEnrich_ConnectionDroppedAfterSendIsAnUnusableAnswer(t *testing.T) {
+	srv := droppingServer(t)
+	c := newTimeoutClient(srv.URL, &http.Client{Timeout: 5 * time.Second})
+
+	_, err := c.Enrich(context.Background(), timeoutTestRequest())
+
+	if err == nil {
+		t.Fatal("Enrich returned no error from a server that drops the connection")
+	}
+	if !llm.IsUnusableAnswer(err) {
+		t.Errorf("error = %v, want an unusable answer: the provider had the request, and charges for it", err)
+	}
+	if strings.Contains(err.Error(), "127.0.0.1") {
+		t.Errorf("error = %v, want no request URL in it: this text is shown on the Finding", err)
+	}
+}
+
+func TestEnrich_ProviderErrorIsNotBilledAndAProxyErrorIsUnknown(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`))
+	}))
+	defer provider.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = w.Write([]byte("<html>504 Gateway Time-out</html>"))
+	}))
+	defer proxy.Close()
+
+	_, err := newTimeoutClient(provider.URL, http.DefaultClient).Enrich(context.Background(), timeoutTestRequest())
+	if !llm.IsNotBilled(err) || llm.IsUnusableAnswer(err) {
+		t.Errorf("provider's own 429: error = %v, want it marked as not billed", err)
+	}
+
+	_, err = newTimeoutClient(proxy.URL, http.DefaultClient).Enrich(context.Background(), timeoutTestRequest())
+	if err == nil || llm.IsNotBilled(err) || llm.IsUnusableAnswer(err) {
+		t.Errorf("proxy's 504 page: error = %v, want a plain error: the client cannot tell whether the provider was working on it", err)
+	}
 }

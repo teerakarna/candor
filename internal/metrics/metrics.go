@@ -24,7 +24,7 @@ const labelResult = "result"
 var (
 	// LLMCallsTotal counts real LLM enrichment calls, by result: success, empty (a well-formed
 	// answer with no usable hypothesis in it), invalid (an answer that could not be parsed or was
-	// cut off, or a request the client timed out on after sending it) or error (no answer at
+	// cut off, or a request to a hosted provider that was sent and got no response) or error (no answer at
 	// all). empty and invalid are billed and count towards the retry limit; error does neither. This is the number the whole
 	// fingerprint/budget mechanism exists to keep small - watch this alongside
 	// EnrichmentSkippedTotal to see the ratio directly.

@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -212,13 +211,18 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		// Giving up on a request the provider already has is not the same as never reaching it:
-		// Anthropic charges for it. The error is rebuilt without the request URL, because an
-		// unusable answer's text is shown on the Finding, where a plain error is only logged.
-		if llm.TimedOutAfterSend(ctx, sent(), err) {
-			return llm.Response{}, llm.Unusable(fmt.Errorf("gave up waiting for the Anthropic API after the request was sent: %w", llm.WithoutURL(err)))
+		// A request the provider already has, and then no response (the time limit ran out, or
+		// the connection was closed or reset), is not the same as never reaching it: Anthropic
+		// charges for it. The error is rebuilt without the request URL, because an unusable
+		// answer's text is shown on the Finding, where other errors are only logged.
+		if llm.LostAfterSend(ctx, sent()) {
+			return llm.Response{}, llm.Unusable(fmt.Errorf("no response from the Anthropic API after the request was sent: %w", llm.WithoutURL(err)))
 		}
-		return llm.Response{}, fmt.Errorf("calling Anthropic API: %w", err)
+		err = fmt.Errorf("calling Anthropic API: %w", err)
+		if !sent() {
+			return llm.Response{}, llm.NotBilled(err)
+		}
+		return llm.Response{}, err
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
@@ -228,13 +232,10 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	respBody, err := llm.ReadResponse(httpResp.Body)
 	if err != nil {
-		tooLarge := errors.Is(err, llm.ErrResponseTooLarge)
-		timedOut := llm.TimedOutAfterSend(ctx, true, err)
 		err = fmt.Errorf("reading response (status %d): %w", httpResp.StatusCode, err)
-		// An oversized reply, and a reply the client stopped waiting for part way, count as an
-		// unusable answer. Any other read error is the connection failing part way, which a
-		// retry may well get past.
-		if answered && (tooLarge || timedOut) {
+		// A success status means the model ran and the call is billed, whatever then went wrong
+		// with reading the reply: too large, cut off, or the time limit running out part way.
+		if answered && ctx.Err() == nil {
 			return llm.Response{}, llm.Unusable(err)
 		}
 		return llm.Response{}, err
@@ -249,7 +250,8 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	if !answered {
 		if resp.Error != nil {
-			return llm.Response{}, fmt.Errorf("anthropic API error (status %d, type %s): %s", httpResp.StatusCode, resp.Error.Type, resp.Error.Message)
+			// Anthropic's own error reply: a failed request, which it does not charge for.
+			return llm.Response{}, llm.NotBilled(fmt.Errorf("anthropic API error (status %d, type %s): %s", httpResp.StatusCode, resp.Error.Type, resp.Error.Message))
 		}
 		return llm.Response{}, fmt.Errorf("anthropic API returned status %d", httpResp.StatusCode)
 	}

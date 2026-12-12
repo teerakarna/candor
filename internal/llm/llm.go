@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http/httptrace"
 	"net/url"
 	"sync/atomic"
@@ -106,7 +105,7 @@ type Response struct {
 // UnusableAnswerError marks an Enrich failure on a call that is billed, or has to be assumed
 // billed, without giving an answer that can be used: the model answered and the content was cut
 // off or malformed or too large to read, or the client gave up waiting after the request had
-// been sent (see TimedOutAfterSend). The caller retries these a bounded number of times per
+// been sent (see LostAfterSend). The caller retries these a bounded number of times per
 // fingerprint.
 type UnusableAnswerError struct {
 	Err error
@@ -141,9 +140,10 @@ func TrackSent(ctx context.Context) (context.Context, func() bool) {
 	return traced, sent.Load
 }
 
-// TimedOutAfterSend reports whether err is the client's own time limit running out on a request
-// the provider had already received. ctx is the caller's context: if that is what ended (the
-// manager shutting down, or a deadline of the caller's), the answer is no.
+// LostAfterSend reports whether a transport error on a request means the provider had the whole
+// request and the client then got no response: its own time limit ran out, or the connection was
+// closed or reset. sent is what TrackSent reported. ctx is the caller's context: if that is what
+// ended (the manager shutting down, or a deadline of the caller's), the answer is no.
 //
 // A hosted provider charges for such a request even though the client never sees the answer
 // (Anthropic: "If your client disconnects or times out in the middle of a request that was on
@@ -151,17 +151,33 @@ func TrackSent(ctx context.Context) (context.Context, func() bool) {
 // UnusableAnswerError and it is retried within the same limit, not for ever. That the request
 // was sent does not prove it was on track to succeed, so a provider that accepts requests and
 // then hangs is counted too: the cost of being wrong that way is a Finding that waits a day,
-// and the cost of being wrong the other way is an unbounded bill. A backend for a self-hosted
-// model, which bills nothing, treats the same timeout as no answer.
-func TimedOutAfterSend(ctx context.Context, sent bool, err error) bool {
-	if !sent || ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+// and the cost of being wrong the other way is an unbounded bill.
+func LostAfterSend(ctx context.Context, sent bool) bool {
+	return sent && ctx.Err() == nil
+}
+
+// NotBilledError marks an Enrich failure on a call that certainly cost nothing: the request never
+// reached the provider, or the provider itself turned it down (a rate limit, a rejected key, an
+// error of its own). The caller gives back the budget unit it counted for the call. An error that
+// is neither this nor an UnusableAnswerError is one where the client cannot tell, such as a
+// proxy's error page: the caller keeps retrying it, and keeps the budget unit, so the budget
+// still bounds whatever those calls may be costing.
+type NotBilledError struct {
+	Err error
+}
+
+func (e *NotBilledError) Error() string { return e.Err.Error() }
+func (e *NotBilledError) Unwrap() error { return e.Err }
+
+// NotBilled wraps err as a NotBilledError.
+func NotBilled(err error) error {
+	return &NotBilledError{Err: err}
+}
+
+// IsNotBilled reports whether err is, or wraps, a NotBilledError.
+func IsNotBilled(err error) bool {
+	_, ok := errors.AsType[*NotBilledError](err)
+	return ok
 }
 
 // WithoutURL returns err with the request URL an HTTP client error carries removed, leaving the
@@ -177,14 +193,19 @@ func WithoutURL(err error) error {
 // decisions internally where that matters (e.g. rate limits). What the caller (FindingReconciler)
 // does with a returned error depends on whether the model answered:
 //
-//   - No answer (rate limit, outage, bad key): return a plain error. The caller keeps trying, with
-//     its own growing delay, so implementations don't need to hand-roll that themselves.
+//   - No answer, and certainly no charge (the request was never sent, or the provider itself
+//     answered with a rate limit, a rejected key or an error of its own): return a NotBilledError
+//     (see NotBilled). The caller keeps trying, with its own growing delay, so implementations
+//     don't need to hand-roll that themselves, and gives the call's budget unit back.
+//   - No answer, and the client cannot tell what happened (a proxy's error page, a reply that is
+//     not in the provider's format): return a plain error. The caller keeps trying in the same
+//     way, but the call keeps its budget unit.
 //   - An answer that could not be used: return an UnusableAnswerError (see Unusable), with a
 //     Response carrying the Usage the provider reported, if it reported any. The caller counts
 //     those tokens, and retries a bounded number of times per fingerprint. This is for a reply
 //     that is recognisably the provider's and whose content is cut off or malformed, or that is
-//     too large to read, and, where the provider bills it, for a request the client timed out
-//     on after sending it (TimedOutAfterSend). A connection that drops while the reply is being read, or a successful
+//     too large to read, and, where the provider bills it, for a request that was sent and got
+//     no response (LostAfterSend). A successful
 //     reply that is not in the provider's format at all (a proxy's error page), says nothing
 //     about the model's answer and is a plain error.
 type Client interface {

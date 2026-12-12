@@ -267,10 +267,10 @@ func TestFindingReconciler_NoAnswer_WaitStartsAgainAfterAnAnswer(t *testing.T) {
 	h.wantCalls(4)
 }
 
-// #200: a call that got no answer does not use up the budget, however many there are.
+// #200: a call the provider turned down does not use up the budget, however many there are.
 func TestFindingReconciler_NoAnswer_DoesNotSpendBudget(t *testing.T) {
 	policy := testPolicy(2)
-	fakeLLM := &countingLLM{err: errors.New("simulated 503")}
+	fakeLLM := &countingLLM{err: llm.NotBilled(errors.New("simulated 503 from the provider"))}
 	h := newRetryHarness(t, fakeLLM, policy)
 	used := func() int32 {
 		got := &candorv1alpha1.SignalPolicy{}
@@ -304,6 +304,36 @@ func TestFindingReconciler_NoAnswer_DoesNotSpendBudget(t *testing.T) {
 	h.wantCondition(metav1.ConditionTrue, reasonEnriched)
 	if got := used(); got != 1 {
 		t.Fatalf("BudgetCallsUsed = %d after the answered call, want 1", got)
+	}
+}
+
+// The other half of #200: when the backend cannot tell whether a call was billed (a proxy's error
+// page in place of the provider's reply), the unit stays spent, so the budget still bounds it.
+func TestFindingReconciler_NoAnswer_OfUnknownCostKeepsItsBudgetUnit(t *testing.T) {
+	policy := testPolicy(2)
+	h := newRetryHarness(t, &countingLLM{err: errors.New("simulated 504 page from a proxy")}, policy)
+	used := func() int32 {
+		got := &candorv1alpha1.SignalPolicy{}
+		if err := h.c.Get(context.Background(), client.ObjectKeyFromObject(policy), got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Status.BudgetCallsUsed
+	}
+
+	h.reconcile()
+	h.now = h.now.Add(noAnswerRetryBase)
+	h.reconcile()
+	h.wantCalls(2)
+	if got := used(); got != 2 {
+		t.Fatalf("BudgetCallsUsed = %d after two calls of unknown cost, want 2", got)
+	}
+
+	// The budget is spent, so the third call is not made.
+	h.now = h.now.Add(2 * noAnswerRetryBase)
+	h.reconcile()
+	h.wantCalls(2)
+	if got := h.finding().Status.EnrichmentFailure; got != nil {
+		t.Errorf("EnrichmentFailure = %+v, want nil: no answer was seen, so no attempt is counted", got)
 	}
 }
 

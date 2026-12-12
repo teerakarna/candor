@@ -62,8 +62,8 @@ const (
 // maxEnrichAttempts is how many unusable answers one fingerprint gets in quick succession. After
 // that the controller asks at most once per enrichCooldown, up to maxEnrichAttemptsTotal. An
 // unusable answer is one that was billed, or has to be assumed billed, and gave nothing to store:
-// truncated or malformed content, a request to a hosted provider that the client timed out on
-// after sending it (issue #201), or hypotheses that were all dropped (issue #211). These are bounded per fingerprint and
+// truncated or malformed content, a request to a hosted provider that was sent and got no
+// response (issue #201), or hypotheses that were all dropped (issue #211). These are bounded per fingerprint and
 // not left to a requeue backoff, which settles at a call every few minutes for ever. A changed fingerprint starts again from zero. A call that never
 // produced an answer (the provider is down, rate limited, or the key is
 // wrong) is not counted: it was not billed, and it must keep retrying so enrichment recovers on
@@ -406,15 +406,19 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 	if err != nil {
 		log.Error(err, "LLM enrichment failed")
 		if !llm.IsUnusableAnswer(err) {
-			// No answer came back, so nothing was billed, and the budget unit counted for this
-			// call is given back: the budget is for calls that cost something, and an outage must
-			// not use it up. The Finding is tried again after a wait that grows with each call in
-			// a row that gets no answer, and never gives up, so a rate limit, an outage or a bad
-			// key heals on its own. No error is returned, because the retry is scheduled here and
-			// must not also go through controller-runtime's backoff, and nothing is written to
-			// the Finding, because a status write would trigger an immediate reconcile.
+			// No answer came back. The Finding is tried again after a wait that grows with each
+			// call in a row that gets none, and never gives up, so a rate limit, an outage or a
+			// bad key heals on its own. No error is returned, because the retry is scheduled here
+			// and must not also go through controller-runtime's backoff, and nothing is written
+			// to the Finding, because a status write would trigger an immediate reconcile.
+			//
+			// The budget unit counted for the call is given back only when the backend is sure
+			// the call cost nothing: the budget is for calls that cost something, and an outage
+			// must not use it up. When the backend cannot tell (a proxy's error page in place of
+			// the provider's reply), the unit stays spent, so the budget still bounds calls that
+			// may be billed without Candor seeing an answer.
 			metrics.LLMCallsTotal.WithLabelValues("error").Inc()
-			if budgetSpent {
+			if budgetSpent && llm.IsNotBilled(err) {
 				if refundErr := signal.RefundBudget(ctx, r.Client, policy); refundErr != nil {
 					log.Error(refundErr, "could not give back the budget unit for a call that got no answer")
 				}

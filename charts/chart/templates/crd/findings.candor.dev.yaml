@@ -196,7 +196,7 @@ spec:
                 description: |-
                   enrichmentFailure records LLM enrichment calls for the current Fingerprint that gave nothing
                   to store (an answer cut off, malformed, too large or with every hypothesis dropped, or a
-                  request the client timed out on). Each of those was billed, so it is what bounds
+                  request to a hosted provider that got no response). Each of those was billed, so it is what bounds
                   retries: after a few for one fingerprint the controller asks at most once a day, and after a
                   fixed total not at all until the content changes. Removing this field by hand gives the
                   fingerprint a fresh set of attempts. Absent when the last call succeeded or no answer has been unusable; it says nothing

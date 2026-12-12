@@ -21,7 +21,7 @@ what's done.
 
 - **Bounded LLM cost, by construction** - an LLM call happens once per distinct cluster-state
   fingerprint, not once per reconcile. If a call is billed without giving a usable answer (cut
-  off, malformed, nothing kept, or timed out on), the model is asked again a fixed, small number
+  off, malformed, nothing kept, or sent and never answered), the model is asked again a fixed, small number
   of times and then not until the content changes. A hard budget ceiling
   degrades to deterministic-only findings on exhaustion rather than silently spending past it.
 - **GitOps-native remediation** — the default write path is a pull request against your GitOps

@@ -115,8 +115,8 @@ type Hypothesis struct {
 
 // EnrichmentFailure counts the LLM enrichment calls for one fingerprint that were billed, or have
 // to be assumed billed, and gave nothing to store: an answer that was cut off, malformed or too
-// large, an answer whose hypotheses were all dropped, or a request to a hosted provider that the
-// client timed out on after sending it. A call that got no answer at all (the provider was down, rate limited, or rejected
+// large, an answer whose hypotheses were all dropped, or a request to a hosted provider that was
+// sent and got no response. A call that got no answer at all (the provider was down, rate limited, or rejected
 // the key) is not counted here: it is retried with a growing delay and never given up on.
 type EnrichmentFailure struct {
 	// fingerprint is the Finding's Fingerprint the counted calls were made for.
@@ -196,7 +196,7 @@ type FindingStatus struct {
 
 	// enrichmentFailure records LLM enrichment calls for the current Fingerprint that gave nothing
 	// to store (an answer cut off, malformed, too large or with every hypothesis dropped, or a
-	// request the client timed out on). Each of those was billed, so it is what bounds
+	// request to a hosted provider that got no response). Each of those was billed, so it is what bounds
 	// retries: after a few for one fingerprint the controller asks at most once a day, and after a
 	// fixed total not at all until the content changes. Removing this field by hand gives the
 	// fingerprint a fresh set of attempts. Absent when the last call succeeded or no answer has been unusable; it says nothing
