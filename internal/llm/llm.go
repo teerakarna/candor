@@ -167,8 +167,7 @@ func TimedOutAfterSend(ctx context.Context, sent bool, err error) bool {
 // WithoutURL returns err with the request URL an HTTP client error carries removed, leaving the
 // cause. Use it for an error whose text ends up somewhere a tenant can read.
 func WithoutURL(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		return urlErr.Err
 	}
 	return err
