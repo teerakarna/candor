@@ -150,14 +150,14 @@ func IsUnusableAnswer(err error) bool {
 //
 // It is a hint, not proof. The transport reports the request as written before its final flush,
 // so a small request can be marked sent while still in a buffer, and LostAfterSend rules out the
-// errors that come from that. A new connection attempt (the transport retrying on a dead
-// keep-alive connection, or following a redirect) starts again from not sent.
+// errors that come from that. Each time the request is handed a connection (the transport
+// retrying on a dead keep-alive connection, or following a redirect) it starts again from not
+// sent. Dials are not watched: one can outlive the request that started it.
 func TrackSent(ctx context.Context) (context.Context, func() bool) {
 	var sent atomic.Bool
 	reset := func() { sent.Store(false) }
 	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn:      func(string) { reset() },
-		ConnectStart: func(string, string) { reset() },
+		GetConn: func(string) { reset() },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			sent.Store(info.Err == nil)
 		},

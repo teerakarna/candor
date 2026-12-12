@@ -380,7 +380,8 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 				"enrichment for %s/%s skipped - budget exhausted (%d/%d calls this window)",
 				finding.Namespace, finding.Name, policy.Status.BudgetCallsUsed, policy.Spec.Budget.MaxCalls)
 			held := ctrl.Result{}
-			if failure.Attempts > 0 {
+			_, waitingOnProvider := r.noAnswer.Load(key)
+			if failure.Attempts > 0 || waitingOnProvider {
 				// A retry was due and its own requeue has been used up, so schedule another look.
 				// A first attempt held by the budget waits for the next event or resync, as it
 				// always has.

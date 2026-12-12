@@ -337,6 +337,19 @@ func TestFindingReconciler_NoAnswer_OfUnknownCostKeepsItsBudgetUnit(t *testing.T
 	}
 }
 
+// A Finding whose calls get no answer keeps its budget unit when the cost is unknown. When that
+// spends the budget, the Finding is looked at again, not left until the next resync.
+func TestFindingReconciler_NoAnswer_HeldByBudgetIsRescheduled(t *testing.T) {
+	h := newRetryHarness(t, &countingLLM{err: errors.New("simulated 401")}, testPolicy(1))
+	h.reconcile()
+	h.now = h.now.Add(noAnswerRetryBase)
+
+	if res := h.reconcile(); res.RequeueAfter != enrichBudgetRecheck {
+		t.Fatalf("RequeueAfter = %v with the call held by budget, want %v", res.RequeueAfter, enrichBudgetRecheck)
+	}
+	h.wantCalls(1)
+}
+
 func TestFindingReconciler_UnusableAnswer_NewFingerprintStartsAgain(t *testing.T) {
 	h := newRetryHarness(t, unusableAnswer())
 	for i := range maxEnrichAttempts {
