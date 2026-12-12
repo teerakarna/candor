@@ -98,8 +98,10 @@ const (
 	noAnswerRetryMax  = 15 * time.Minute
 )
 
-// enrichBudgetRecheck is how soon a Finding with a retry due is looked at again when the budget
-// held that retry back.
+// enrichBudgetRecheck is how soon a Finding is looked at again when the budget held back a call
+// it was due to make: a retry after an unusable answer, or another try after the provider gave no
+// answer. It is not capped, unlike the attempts on an unusable answer: the budget window ends on
+// its own, and each look costs an event and a metric, not a call.
 const enrichBudgetRecheck = time.Hour
 
 // enrichRetryDelay is how long to wait after the given number of unusable answers.
