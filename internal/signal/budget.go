@@ -89,3 +89,29 @@ func CheckBudget(ctx context.Context, c client.Client, policy *candorv1alpha1.Si
 
 	return allowed, nil
 }
+
+// RefundBudget gives back the unit CheckBudget counted for a call that got no answer: the
+// provider was down, rate limited or unreachable, so nothing was generated and nothing billed.
+// Without it an outage spends a namespace's whole budget on retries, and the Findings that arrive
+// once the provider is back are held until the window resets (issue #200). A nil Budget, or a
+// count already at zero, is a no-op.
+//
+// The same single-writer assumption as CheckBudget applies.
+func RefundBudget(ctx context.Context, c client.Client, policy *candorv1alpha1.SignalPolicy) error {
+	b := policy.Spec.Budget
+	if b == nil || policy.Status.BudgetCallsUsed <= 0 {
+		return nil
+	}
+	policy.Status.BudgetCallsUsed--
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type:               "BudgetExhausted",
+		ObservedGeneration: policy.Generation,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonWithinBudget,
+		Message:            fmt.Sprintf("%d/%d calls used this window", policy.Status.BudgetCallsUsed, b.MaxCalls),
+	})
+	if err := c.Status().Update(ctx, policy); err != nil {
+		return fmt.Errorf("refunding a budget unit on SignalPolicy %s/%s: %w", policy.Namespace, policy.Name, err)
+	}
+	return nil
+}

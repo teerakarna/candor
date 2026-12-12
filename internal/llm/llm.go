@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http/httptrace"
+	"sync/atomic"
 )
 
 // Request is the deterministic facts about one Finding, and nothing else - the narrowest input
@@ -99,10 +102,11 @@ type Response struct {
 	Usage      Usage
 }
 
-// UnusableAnswerError marks an Enrich failure where the model did answer, so the call was billed,
-// but the answer could not be used: its content was cut off or malformed, or it was too large to
-// read. The caller
-// retries these a bounded number of times per fingerprint.
+// UnusableAnswerError marks an Enrich failure on a call that is billed, or has to be assumed
+// billed, without giving an answer that can be used: the model answered and the content was cut
+// off or malformed or too large to read, or the client gave up waiting after the request had
+// been sent (see TimedOutAfterSend). The caller retries these a bounded number of times per
+// fingerprint.
 type UnusableAnswerError struct {
 	Err error
 }
@@ -121,18 +125,54 @@ func IsUnusableAnswer(err error) bool {
 	return errors.As(err, &u)
 }
 
+// TrackSent returns a context for one HTTP request, and a function that reports whether that
+// request has been written to the connection in full. It is what tells a time limit that ran out
+// while waiting for the answer from one that ran out before the provider was sent anything.
+func TrackSent(ctx context.Context) (context.Context, func() bool) {
+	var sent atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				sent.Store(true)
+			}
+		},
+	})
+	return traced, sent.Load
+}
+
+// TimedOutAfterSend reports whether err is the client's own time limit running out on a request
+// the provider had already received. ctx is the caller's context: if that is what ended (the
+// manager shutting down, or a deadline of the caller's), the answer is no.
+//
+// A hosted provider charges for such a request even though the client never sees the answer
+// (Anthropic: "If your client disconnects or times out in the middle of a request that was on
+// track to succeed, that request is still charged"), so a backend returns it as an
+// UnusableAnswerError and it is retried within the same limit, not for ever. A self-hosted model
+// costs nothing, but the same limit keeps a model that is too slow for its time limit from being
+// asked again every few minutes for good.
+func TimedOutAfterSend(ctx context.Context, sent bool, err error) bool {
+	if !sent || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // Client enriches a Request into a Response. Implementations own their own retry/backoff
 // decisions internally where that matters (e.g. rate limits). What the caller (FindingReconciler)
 // does with a returned error depends on whether the model answered:
 //
-//   - No answer (rate limit, outage, bad key): return a plain error. The caller requeues with
-//     controller-runtime's own backoff and keeps trying, so implementations don't need to hand-roll
-//     that themselves.
+//   - No answer (rate limit, outage, bad key): return a plain error. The caller keeps trying, with
+//     its own growing delay, so implementations don't need to hand-roll that themselves.
 //   - An answer that could not be used: return an UnusableAnswerError (see Unusable), with a
 //     Response carrying the Usage the provider reported, if it reported any. The caller counts
 //     those tokens, and retries a bounded number of times per fingerprint. This is for a reply
 //     that is recognisably the provider's and whose content is cut off or malformed, or that is
-//     too large to read. A connection that drops while the reply is being read, or a successful
+//     too large to read, and for a request the client timed out on after sending it
+//     (TimedOutAfterSend). A connection that drops while the reply is being read, or a successful
 //     reply that is not in the provider's format at all (a proxy's error page), says nothing
 //     about the model's answer and is a plain error.
 type Client interface {

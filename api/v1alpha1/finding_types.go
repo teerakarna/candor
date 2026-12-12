@@ -113,15 +113,17 @@ type Hypothesis struct {
 	RecommendedAction string `json:"recommendedAction,omitempty"`
 }
 
-// EnrichmentFailure counts the LLM enrichment calls for one fingerprint whose answer could not be
-// used. A call that got no answer at all (the provider was down, rate limited, or rejected the
-// key) is not counted here: it is retried with backoff and never given up on.
+// EnrichmentFailure counts the LLM enrichment calls for one fingerprint that were billed, or have
+// to be assumed billed, and gave nothing to store: an answer that was cut off, malformed or too
+// large, an answer whose hypotheses were all dropped, or a request the client timed out on after
+// sending it. A call that got no answer at all (the provider was down, rate limited, or rejected
+// the key) is not counted here: it is retried with a growing delay and never given up on.
 type EnrichmentFailure struct {
 	// fingerprint is the Finding's Fingerprint the counted calls were made for.
 	// +required
 	Fingerprint string `json:"fingerprint"`
 
-	// attempts is how many enrichment calls for this fingerprint returned an unusable answer.
+	// attempts is how many enrichment calls for this fingerprint were counted.
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	Attempts int32 `json:"attempts"`
@@ -192,8 +194,9 @@ type FindingStatus struct {
 	// +optional
 	ProposedPullRequestFingerprint string `json:"proposedPullRequestFingerprint,omitempty"`
 
-	// enrichmentFailure records LLM enrichment calls for the current Fingerprint whose answer could
-	// not be used (cut off, malformed, too large). Each of those was billed, so it is what bounds
+	// enrichmentFailure records LLM enrichment calls for the current Fingerprint that gave nothing
+	// to store (an answer cut off, malformed, too large or with every hypothesis dropped, or a
+	// request the client timed out on). Each of those was billed, so it is what bounds
 	// retries: after a few for one fingerprint the controller asks at most once a day, and after a
 	// fixed total not at all until the content changes. Removing this field by hand gives the
 	// fingerprint a fresh set of attempts. Absent when the last call succeeded or no answer has been unusable; it says nothing

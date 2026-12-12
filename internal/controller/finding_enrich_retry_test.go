@@ -212,18 +212,98 @@ func TestFindingReconciler_UnusableAnswer_RecoversAfterCooldown(t *testing.T) {
 // would leave every Finding it touched unenriched for good.
 func TestFindingReconciler_NoAnswer_IsNotCountedAndKeepsRetrying(t *testing.T) {
 	h := newRetryHarness(t, &countingLLM{err: errors.New("simulated 503")})
-	for i := range maxEnrichAttempts + 3 {
-		if _, err := h.r.Reconcile(context.Background(), h.key); err == nil {
-			t.Fatalf("reconcile %d returned no error, want the error back so controller-runtime backs off and retries", i)
+	// More calls than the limit on unusable answers, and enough to reach the longest wait.
+	const calls = maxEnrichAttemptsTotal + 5
+	want := noAnswerRetryBase
+	for i := range calls {
+		res := h.reconcile()
+		if res.RequeueAfter != want {
+			t.Fatalf("call %d: RequeueAfter = %v, want %v", i+1, res.RequeueAfter, want)
 		}
+		h.wantCalls(int32(i + 1))
+
+		// A reconcile before the wait is over (a resync, an unrelated event) makes no call.
+		h.now = h.now.Add(want - time.Second)
+		if res := h.reconcile(); res.RequeueAfter != time.Second {
+			t.Fatalf("call %d: RequeueAfter = %v one second before the wait ends, want 1s", i+1, res.RequeueAfter)
+		}
+		h.wantCalls(int32(i + 1))
+		h.now = h.now.Add(time.Second)
+		want = min(want*2, noAnswerRetryMax)
 	}
-	h.wantCalls(maxEnrichAttempts + 3)
+	if want != noAnswerRetryMax {
+		t.Fatalf("the test did not reach the longest wait, got to %v", want)
+	}
 	got := h.finding()
 	if got.Status.EnrichmentFailure != nil {
 		t.Errorf("EnrichmentFailure = %+v, want nil: nothing was billed", got.Status.EnrichmentFailure)
 	}
 	if c := meta.FindStatusCondition(got.Status.Conditions, conditionEnriched); c != nil {
-		t.Errorf("condition = %+v, want none: a status write would bypass the requeue backoff", c)
+		t.Errorf("condition = %+v, want none: a status write would trigger an immediate reconcile", c)
+	}
+}
+
+// When the provider is back, the first answer ends the waits, and a later outage starts them
+// again from the base.
+func TestFindingReconciler_NoAnswer_WaitStartsAgainAfterAnAnswer(t *testing.T) {
+	fakeLLM := &countingLLM{err: errors.New("simulated 503")}
+	h := newRetryHarness(t, fakeLLM)
+	h.reconcile()
+	h.now = h.now.Add(noAnswerRetryBase)
+	if res := h.reconcile(); res.RequeueAfter != 2*noAnswerRetryBase {
+		t.Fatalf("RequeueAfter = %v after the second call with no answer, want %v", res.RequeueAfter, 2*noAnswerRetryBase)
+	}
+
+	h.now = h.now.Add(2 * noAnswerRetryBase)
+	fakeLLM.err = llm.Unusable(errors.New("simulated malformed answer"))
+	h.reconcile()
+	h.wantCalls(3)
+
+	h.now = h.now.Add(enrichRetryDelays[0])
+	fakeLLM.err = errors.New("simulated 503")
+	if res := h.reconcile(); res.RequeueAfter != noAnswerRetryBase {
+		t.Fatalf("RequeueAfter = %v for the first call with no answer after an answer, want %v", res.RequeueAfter, noAnswerRetryBase)
+	}
+	h.wantCalls(4)
+}
+
+// #200: a call that got no answer does not use up the budget, however many there are.
+func TestFindingReconciler_NoAnswer_DoesNotSpendBudget(t *testing.T) {
+	policy := testPolicy(2)
+	fakeLLM := &countingLLM{err: errors.New("simulated 503")}
+	h := newRetryHarness(t, fakeLLM, policy)
+	used := func() int32 {
+		got := &candorv1alpha1.SignalPolicy{}
+		if err := h.c.Get(context.Background(), client.ObjectKeyFromObject(policy), got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Status.BudgetCallsUsed
+	}
+
+	wait := noAnswerRetryBase
+	for i := range 6 {
+		h.reconcile()
+		h.wantCalls(int32(i + 1))
+		if got := used(); got != 0 {
+			t.Fatalf("BudgetCallsUsed = %d after %d calls with no answer, want 0", got, i+1)
+		}
+		h.now = h.now.Add(wait)
+		wait = min(wait*2, noAnswerRetryMax)
+	}
+	select {
+	case e := <-h.recorder.Events:
+		t.Fatalf("event %q emitted, want none: the budget was never exhausted", e)
+	default:
+	}
+
+	// The provider is back: the call that is answered is the one that counts.
+	fakeLLM.err = nil
+	fakeLLM.resp = llm.Response{Hypotheses: []llm.Hypothesis{{Cause: "c", Confidence: 0.9, Rationale: "r"}}}
+	h.reconcile()
+	h.wantCalls(7)
+	h.wantCondition(metav1.ConditionTrue, reasonEnriched)
+	if got := used(); got != 1 {
+		t.Fatalf("BudgetCallsUsed = %d after the answered call, want 1", got)
 	}
 }
 
@@ -294,22 +374,34 @@ func TestFindingReconciler_UnusableAnswer_WaitingDoesNotSpendBudget(t *testing.T
 	}
 }
 
-// #173: an answer with nothing usable settles the fingerprint, but is not reported as a success.
-func TestFindingReconciler_NoUsableHypotheses_IsVisible(t *testing.T) {
+// #173 and #211: an answer with nothing usable is not reported as a success, and is retried within
+// the same limit as an answer that could not be parsed.
+func TestFindingReconciler_NoUsableHypotheses_IsVisibleAndRetried(t *testing.T) {
 	// The first entry's confidence is out of range, so toHypotheses keeps nothing.
-	h := newRetryHarness(t, &countingLLM{resp: llm.Response{Hypotheses: []llm.Hypothesis{
+	fakeLLM := &countingLLM{resp: llm.Response{Hypotheses: []llm.Hypothesis{
 		{Cause: "x", Confidence: 90, Rationale: "r"},
-	}}})
+	}}}
+	h := newRetryHarness(t, fakeLLM)
 	beforeEmpty := testutil.ToFloat64(metrics.LLMCallsTotal.WithLabelValues("empty"))
 	beforeSuccess := testutil.ToFloat64(metrics.LLMCallsTotal.WithLabelValues("success"))
 
-	h.reconcile()
+	if res := h.reconcile(); res.RequeueAfter != enrichRetryDelays[0] {
+		t.Fatalf("RequeueAfter = %v after the first empty answer, want %v", res.RequeueAfter, enrichRetryDelays[0])
+	}
 	h.reconcile()
 
 	h.wantCalls(1)
-	h.wantCondition(metav1.ConditionFalse, reasonNoUsableHypotheses)
-	if got := h.finding().Status.EnrichedFingerprint; got != testFingerprint1 {
-		t.Errorf("EnrichedFingerprint = %q, want it set so the same answer is not paid for twice", got)
+	h.wantCondition(metav1.ConditionFalse, reasonEnrichmentError)
+	got := h.finding()
+	if got.Status.EnrichedFingerprint != "" {
+		t.Errorf("EnrichedFingerprint = %q, want empty: the content has no enrichment yet", got.Status.EnrichedFingerprint)
+	}
+	if got.Status.EnrichmentFailure == nil || got.Status.EnrichmentFailure.Attempts != 1 {
+		t.Errorf("EnrichmentFailure = %+v, want 1 attempt", got.Status.EnrichmentFailure)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, conditionEnriched)
+	if !strings.Contains(cond.Message, "returned 1 hypotheses and none was usable") {
+		t.Errorf("condition message = %q, want it to say what was wrong with the answer", cond.Message)
 	}
 	if got := testutil.ToFloat64(metrics.LLMCallsTotal.WithLabelValues("empty")) - beforeEmpty; got != 1 {
 		t.Errorf("candor_llm_calls_total{result=empty} increased by %v, want 1", got)
@@ -317,6 +409,29 @@ func TestFindingReconciler_NoUsableHypotheses_IsVisible(t *testing.T) {
 	if got := testutil.ToFloat64(metrics.LLMCallsTotal.WithLabelValues("success")) - beforeSuccess; got != 0 {
 		t.Errorf("candor_llm_calls_total{result=success} increased by %v, want 0", got)
 	}
+
+	// The next answer is fine, which is what a small model usually does.
+	h.now = h.now.Add(enrichRetryDelays[0])
+	fakeLLM.resp = llm.Response{Hypotheses: []llm.Hypothesis{{Cause: "c", Confidence: 0.9, Rationale: "r"}}}
+	h.reconcile()
+	h.wantCalls(2)
+	h.wantCondition(metav1.ConditionTrue, reasonEnriched)
+	if got := h.finding().Status.EnrichmentFailure; got != nil {
+		t.Errorf("EnrichmentFailure = %+v after a usable answer, want nil", got)
+	}
+}
+
+// #211: a model that never returns anything usable is not asked for ever.
+func TestFindingReconciler_NoUsableHypotheses_TotalIsCapped(t *testing.T) {
+	h := newRetryHarness(t, &countingLLM{resp: llm.Response{}})
+	for i := range maxEnrichAttemptsTotal {
+		h.reconcile()
+		h.wantCalls(int32(i + 1))
+		h.now = h.now.Add(enrichCooldown)
+	}
+	h.wantCondition(metav1.ConditionFalse, reasonRetriesExhausted)
+	h.reconcile()
+	h.wantCalls(maxEnrichAttemptsTotal)
 }
 
 // The second half of #172: a call that fails after the model answered is still billed.

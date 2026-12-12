@@ -72,8 +72,10 @@ spec:
                   until the window resets - it never silently keeps spending past the ceiling.
                 properties:
                   maxCalls:
-                    description: maxCalls is the maximum number of LLM enrichment
-                      calls allowed within one window.
+                    description: |-
+                      maxCalls is the maximum number of LLM enrichment calls allowed within one window. A call
+                      that got no answer at all (the provider was down, rate limited or unreachable) is not
+                      counted, so an outage does not use the budget up.
                     format: int32
                     minimum: 1
                     type: integer
