@@ -228,8 +228,14 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 	}
 
 	if resp.Error != "" {
-		// Ollama's own error reply: it turned the request down and generated nothing.
-		return llm.Response{}, llm.NotBilled(fmt.Errorf("ollama API error (status %d): %s", httpResp.StatusCode, resp.Error))
+		// Ollama's own error reply: it generated nothing. Only a fault on its side gives the
+		// budget unit back. A request it rejects (an unknown model, say) will be rejected again,
+		// and must not be retried with nothing counting it.
+		apiErr := fmt.Errorf("ollama API error (status %d): %s", httpResp.StatusCode, resp.Error)
+		if llm.Transient(httpResp.StatusCode) {
+			return llm.Response{}, llm.NotBilled(apiErr)
+		}
+		return llm.Response{}, apiErr
 	}
 	if !answered {
 		return llm.Response{}, fmt.Errorf("ollama API returned status %d", httpResp.StatusCode)

@@ -71,9 +71,9 @@ spec:
                   maxCalls:
                     description: |-
                       maxCalls is the maximum number of LLM enrichment calls allowed within one window. A call
-                      that never reached the provider, or that the provider itself turned down (a rate limit, a
-                      rejected key, an error of its own), is not counted, so an outage of that kind does not use
-                      the budget up. Every other call is, whether or not it produced an answer.
+                      that never reached the provider, or that the provider answered with a rate limit or a
+                      fault of its own, is not counted, so an outage of that kind does not use the budget up.
+                      Every other call is, whether or not it produced an answer.
                     format: int32
                     minimum: 1
                     type: integer

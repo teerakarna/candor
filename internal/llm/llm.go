@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/http/httptrace"
-	"net/url"
 	"sync/atomic"
+	"syscall"
 )
 
 // Request is the deterministic facts about one Finding, and nothing else - the narrowest input
@@ -109,6 +111,9 @@ type Response struct {
 // fingerprint.
 type UnusableAnswerError struct {
 	Err error
+	// Detail, if set, is the underlying error in full, addresses included. Err is shown on the
+	// Finding, so Detail is for the log only and is not part of Error or the wrapped chain.
+	Detail error
 }
 
 func (e *UnusableAnswerError) Error() string { return e.Err.Error() }
@@ -119,6 +124,20 @@ func Unusable(err error) error {
 	return &UnusableAnswerError{Err: err}
 }
 
+// UnusableWithDetail is Unusable for an error whose text must not be shown as it is: shown is
+// what goes on the Finding, detail is kept for the log.
+func UnusableWithDetail(shown, detail error) error {
+	return &UnusableAnswerError{Err: shown, Detail: detail}
+}
+
+// Detail returns the log-only detail of an UnusableAnswerError, or nil.
+func Detail(err error) error {
+	if u, ok := errors.AsType[*UnusableAnswerError](err); ok {
+		return u.Detail
+	}
+	return nil
+}
+
 // IsUnusableAnswer reports whether err is, or wraps, an UnusableAnswerError.
 func IsUnusableAnswer(err error) bool {
 	var u *UnusableAnswerError
@@ -126,15 +145,21 @@ func IsUnusableAnswer(err error) bool {
 }
 
 // TrackSent returns a context for one HTTP request, and a function that reports whether that
-// request has been written to the connection in full. It is what tells a time limit that ran out
-// while waiting for the answer from one that ran out before the provider was sent anything.
+// request has been written out in full on the connection it last used. It is what tells a
+// request the provider received from one it was never sent.
+//
+// It is a hint, not proof. The transport reports the request as written before its final flush,
+// so a small request can be marked sent while still in a buffer, and LostAfterSend rules out the
+// errors that come from that. A new connection attempt (the transport retrying on a dead
+// keep-alive connection, or following a redirect) starts again from not sent.
 func TrackSent(ctx context.Context) (context.Context, func() bool) {
 	var sent atomic.Bool
+	reset := func() { sent.Store(false) }
 	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn:      func(string) { reset() },
+		ConnectStart: func(string, string) { reset() },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err == nil {
-				sent.Store(true)
-			}
+			sent.Store(info.Err == nil)
 		},
 	})
 	return traced, sent.Load
@@ -142,8 +167,10 @@ func TrackSent(ctx context.Context) (context.Context, func() bool) {
 
 // LostAfterSend reports whether a transport error on a request means the provider had the whole
 // request and the client then got no response: its own time limit ran out, or the connection was
-// closed or reset. sent is what TrackSent reported. ctx is the caller's context: if that is what
-// ended (the manager shutting down, or a deadline of the caller's), the answer is no.
+// closed or reset while it waited. sent is what TrackSent reported. ctx is the caller's context:
+// if that is what ended (the manager shutting down, or a deadline of the caller's), the answer
+// is no. So it is for an error from connecting or from writing, which means the request did not
+// get there whatever sent says.
 //
 // A hosted provider charges for such a request even though the client never sees the answer
 // (Anthropic: "If your client disconnects or times out in the middle of a request that was on
@@ -152,16 +179,47 @@ func TrackSent(ctx context.Context) (context.Context, func() bool) {
 // was sent does not prove it was on track to succeed, so a provider that accepts requests and
 // then hangs is counted too: the cost of being wrong that way is a Finding that waits a day,
 // and the cost of being wrong the other way is an unbounded bill.
-func LostAfterSend(ctx context.Context, sent bool) bool {
-	return sent && ctx.Err() == nil
+func LostAfterSend(ctx context.Context, sent bool, err error) bool {
+	if !sent || ctx.Err() != nil {
+		return false
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && (opErr.Op == "dial" || opErr.Op == "write") {
+		return false
+	}
+	return true
 }
 
-// NotBilledError marks an Enrich failure on a call that certainly cost nothing: the request never
-// reached the provider, or the provider itself turned it down (a rate limit, a rejected key, an
-// error of its own). The caller gives back the budget unit it counted for the call. An error that
-// is neither this nor an UnusableAnswerError is one where the client cannot tell, such as a
-// proxy's error page: the caller keeps retrying it, and keeps the budget unit, so the budget
-// still bounds whatever those calls may be costing.
+// TransportFailure describes err, a failed HTTP exchange, in words that are safe to show on a
+// Finding: what kind of failure it was, and none of the addresses the error itself carries (the
+// request URL, and the local and remote IP and port of the connection).
+func TransportFailure(err error) string {
+	netErr, isNet := errors.AsType[net.Error](err)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), isNet && netErr.Timeout():
+		return "the time limit ran out"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "the connection was closed"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "the connection was reset"
+	default:
+		return "the connection failed"
+	}
+}
+
+// Transient reports whether an HTTP status from a provider is one that a later call may not get:
+// a rate limit or a fault on the provider's side. Any other error status is the provider turning
+// down this request or this key, and will be the same next time.
+func Transient(status int) bool {
+	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+}
+
+// NotBilledError marks an Enrich failure on a call that certainly cost nothing and that a later
+// call may not repeat: the request never reached the provider, or the provider answered with a
+// rate limit or a fault of its own (see Transient). The caller gives back the budget unit it
+// counted for the call. An error that is neither this nor an UnusableAnswerError keeps its unit,
+// so the budget goes on bounding it. That covers a failure the client cannot read (a proxy's
+// error page) and one that will not go away by waiting (a rejected key, a request the provider
+// says is invalid), which would otherwise be retried for ever with nothing counting it.
 type NotBilledError struct {
 	Err error
 }
@@ -180,25 +238,17 @@ func IsNotBilled(err error) bool {
 	return ok
 }
 
-// WithoutURL returns err with the request URL an HTTP client error carries removed, leaving the
-// cause. Use it for an error whose text ends up somewhere a tenant can read.
-func WithoutURL(err error) error {
-	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		return urlErr.Err
-	}
-	return err
-}
-
 // Client enriches a Request into a Response. Implementations own their own retry/backoff
 // decisions internally where that matters (e.g. rate limits). What the caller (FindingReconciler)
 // does with a returned error depends on whether the model answered:
 //
-//   - No answer, and certainly no charge (the request was never sent, or the provider itself
-//     answered with a rate limit, a rejected key or an error of its own): return a NotBilledError
+//   - No answer, certainly no charge, and nothing a later call must repeat (the request was never
+//     sent, or the provider itself answered with a rate limit or a fault of its own): return a NotBilledError
 //     (see NotBilled). The caller keeps trying, with its own growing delay, so implementations
 //     don't need to hand-roll that themselves, and gives the call's budget unit back.
-//   - No answer, and the client cannot tell what happened (a proxy's error page, a reply that is
-//     not in the provider's format): return a plain error. The caller keeps trying in the same
+//   - No answer, and either the client cannot tell what happened (a proxy's error page, a reply
+//     that is not in the provider's format) or waiting will not change it (a rejected key, an
+//     invalid request): return a plain error. The caller keeps trying in the same
 //     way, but the call keeps its budget unit.
 //   - An answer that could not be used: return an UnusableAnswerError (see Unusable), with a
 //     Response carrying the Usage the provider reported, if it reported any. The caller counts

@@ -215,8 +215,63 @@ func TestEnrich_ProviderErrorIsNotBilledAndAProxyErrorIsUnknown(t *testing.T) {
 		t.Errorf("provider's own 429: error = %v, want it marked as not billed", err)
 	}
 
+	rejected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`))
+	}))
+	defer rejected.Close()
+	_, err = newTimeoutClient(rejected.URL, http.DefaultClient).Enrich(context.Background(), timeoutTestRequest())
+	if err == nil || llm.IsNotBilled(err) || llm.IsUnusableAnswer(err) {
+		t.Errorf("provider's own 401: error = %v, want a plain error: it will be rejected again, so it keeps its budget unit", err)
+	}
+
 	_, err = newTimeoutClient(proxy.URL, http.DefaultClient).Enrich(context.Background(), timeoutTestRequest())
 	if err == nil || llm.IsNotBilled(err) || llm.IsUnusableAnswer(err) {
 		t.Errorf("proxy's 504 page: error = %v, want a plain error: the client cannot tell whether the provider was working on it", err)
+	}
+}
+
+// resettingServer reads the request and then resets the connection, the way a gateway that has
+// given up on its upstream does.
+func resettingServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		// Closing with unread data pending and no linger sends a reset, not a clean close.
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
+		_ = conn.Close()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// What an unusable answer says is written to the Finding's condition, which a tenant can read.
+func TestEnrich_UnusableAnswerFromATransportFailureShowsNoAddress(t *testing.T) {
+	servers := map[string]*httptest.Server{
+		"closed":        droppingServer(t),
+		"reset":         resettingServer(t),
+		"hung":          hangingServer(t, false),
+		"hung mid-body": hangingServer(t, true),
+	}
+	for name, srv := range servers {
+		c := newTimeoutClient(srv.URL, &http.Client{Timeout: 300 * time.Millisecond})
+		_, err := c.Enrich(context.Background(), timeoutTestRequest())
+		if !llm.IsUnusableAnswer(err) {
+			t.Errorf("%s: error = %v, want an unusable answer", name, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "127.0.0.1") || strings.Contains(err.Error(), "http://") {
+			t.Errorf("%s: error = %q, want no address in it", name, err)
+		}
+		if llm.Detail(err) == nil {
+			t.Errorf("%s: no detail kept for the log", name)
+		}
 	}
 }

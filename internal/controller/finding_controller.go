@@ -404,7 +404,11 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 
 	memo := enrichMemo{uid: finding.UID, fingerprint: finding.Status.Fingerprint}
 	if err != nil {
-		log.Error(err, "LLM enrichment failed")
+		if detail := llm.Detail(err); detail != nil {
+			log.Error(err, "LLM enrichment failed", "detail", detail.Error())
+		} else {
+			log.Error(err, "LLM enrichment failed")
+		}
 		if !llm.IsUnusableAnswer(err) {
 			// No answer came back. The Finding is tried again after a wait that grows with each
 			// call in a row that gets none, and never gives up, so a rate limit, an outage or a
