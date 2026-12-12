@@ -115,8 +115,8 @@ type Hypothesis struct {
 
 // EnrichmentFailure counts the LLM enrichment calls for one fingerprint that were billed, or have
 // to be assumed billed, and gave nothing to store: an answer that was cut off, malformed or too
-// large, an answer whose hypotheses were all dropped, or a request the client timed out on after
-// sending it. A call that got no answer at all (the provider was down, rate limited, or rejected
+// large, an answer whose hypotheses were all dropped, or a request to a hosted provider that the
+// client timed out on after sending it. A call that got no answer at all (the provider was down, rate limited, or rejected
 // the key) is not counted here: it is retried with a growing delay and never given up on.
 type EnrichmentFailure struct {
 	// fingerprint is the Finding's Fingerprint the counted calls were made for.

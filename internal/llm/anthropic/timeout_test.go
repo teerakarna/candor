@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,9 @@ func TestEnrich_TimeoutWaitingForTheAnswerIsAnUnusableAnswer(t *testing.T) {
 	}
 	if !llm.IsUnusableAnswer(err) {
 		t.Errorf("error = %v, want an unusable answer: the provider had the request when the client gave up", err)
+	}
+	if strings.Contains(err.Error(), srv.URL) || strings.Contains(err.Error(), "127.0.0.1") {
+		t.Errorf("error = %v, want no request URL in it: this text is shown on the Finding", err)
 	}
 }
 

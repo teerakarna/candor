@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http/httptrace"
+	"net/url"
 	"sync/atomic"
 )
 
@@ -146,10 +147,12 @@ func TrackSent(ctx context.Context) (context.Context, func() bool) {
 //
 // A hosted provider charges for such a request even though the client never sees the answer
 // (Anthropic: "If your client disconnects or times out in the middle of a request that was on
-// track to succeed, that request is still charged"), so a backend returns it as an
-// UnusableAnswerError and it is retried within the same limit, not for ever. A self-hosted model
-// costs nothing, but the same limit keeps a model that is too slow for its time limit from being
-// asked again every few minutes for good.
+// track to succeed, that request is still charged"), so a backend for one returns it as an
+// UnusableAnswerError and it is retried within the same limit, not for ever. That the request
+// was sent does not prove it was on track to succeed, so a provider that accepts requests and
+// then hangs is counted too: the cost of being wrong that way is a Finding that waits a day,
+// and the cost of being wrong the other way is an unbounded bill. A backend for a self-hosted
+// model, which bills nothing, treats the same timeout as no answer.
 func TimedOutAfterSend(ctx context.Context, sent bool, err error) bool {
 	if !sent || ctx.Err() != nil {
 		return false
@@ -159,6 +162,16 @@ func TimedOutAfterSend(ctx context.Context, sent bool, err error) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// WithoutURL returns err with the request URL an HTTP client error carries removed, leaving the
+// cause. Use it for an error whose text ends up somewhere a tenant can read.
+func WithoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
 
 // Client enriches a Request into a Response. Implementations own their own retry/backoff
@@ -171,8 +184,8 @@ func TimedOutAfterSend(ctx context.Context, sent bool, err error) bool {
 //     Response carrying the Usage the provider reported, if it reported any. The caller counts
 //     those tokens, and retries a bounded number of times per fingerprint. This is for a reply
 //     that is recognisably the provider's and whose content is cut off or malformed, or that is
-//     too large to read, and for a request the client timed out on after sending it
-//     (TimedOutAfterSend). A connection that drops while the reply is being read, or a successful
+//     too large to read, and, where the provider bills it, for a request the client timed out
+//     on after sending it (TimedOutAfterSend). A connection that drops while the reply is being read, or a successful
 //     reply that is not in the provider's format at all (a proxy's error page), says nothing
 //     about the model's answer and is a plain error.
 type Client interface {

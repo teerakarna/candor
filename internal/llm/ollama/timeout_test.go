@@ -28,9 +28,9 @@ import (
 	"github.com/teerakarna/candor/internal/llm"
 )
 
-// These cover issue #201: a request the client gives up on after the provider has it is billed,
-// or has to be assumed billed, so it must come back as an unusable answer and be retried within
-// the limit. A request that never reached the provider must not.
+// The other side of issue #201: a self-hosted model bills nothing, so a time limit that runs out
+// is no answer, wherever it runs out, and is never counted against the Finding. Compare
+// internal/llm/anthropic, where a timeout after the request was sent is an unusable answer.
 
 // hangingServer accepts the request and then, depending on partial, either says nothing or sends
 // a success status and the start of a body, until the test ends.
@@ -59,7 +59,7 @@ func timeoutTestRequest() llm.Request {
 	return llm.Request{Provider: testProvider, Kind: testKind, Name: testName}
 }
 
-func TestEnrich_TimeoutWaitingForTheAnswerIsAnUnusableAnswer(t *testing.T) {
+func TestEnrich_TimeoutWaitingForTheAnswerIsNotAnUnusableAnswer(t *testing.T) {
 	srv := hangingServer(t, false)
 	c := newTimeoutClient(srv.URL, &http.Client{Timeout: 200 * time.Millisecond})
 
@@ -68,12 +68,12 @@ func TestEnrich_TimeoutWaitingForTheAnswerIsAnUnusableAnswer(t *testing.T) {
 	if err == nil {
 		t.Fatal("Enrich returned no error from a server that never answers")
 	}
-	if !llm.IsUnusableAnswer(err) {
-		t.Errorf("error = %v, want an unusable answer: the provider had the request when the client gave up", err)
+	if llm.IsUnusableAnswer(err) {
+		t.Errorf("error = %v, want a plain error: a model that is loading or busy is an outage, and nothing is billed", err)
 	}
 }
 
-func TestEnrich_TimeoutWhileReadingTheAnswerIsAnUnusableAnswer(t *testing.T) {
+func TestEnrich_TimeoutWhileReadingTheAnswerIsNotAnUnusableAnswer(t *testing.T) {
 	srv := hangingServer(t, true)
 	c := newTimeoutClient(srv.URL, &http.Client{Timeout: 200 * time.Millisecond})
 
@@ -82,8 +82,8 @@ func TestEnrich_TimeoutWhileReadingTheAnswerIsAnUnusableAnswer(t *testing.T) {
 	if err == nil {
 		t.Fatal("Enrich returned no error from a server that stops part way through its reply")
 	}
-	if !llm.IsUnusableAnswer(err) {
-		t.Errorf("error = %v, want an unusable answer: the model was already answering when the client gave up", err)
+	if llm.IsUnusableAnswer(err) {
+		t.Errorf("error = %v, want a plain error: nothing is billed for a reply that was not finished", err)
 	}
 }
 

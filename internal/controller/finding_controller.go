@@ -62,8 +62,8 @@ const (
 // maxEnrichAttempts is how many unusable answers one fingerprint gets in quick succession. After
 // that the controller asks at most once per enrichCooldown, up to maxEnrichAttemptsTotal. An
 // unusable answer is one that was billed, or has to be assumed billed, and gave nothing to store:
-// truncated or malformed content, a request the client timed out on after sending it (issue
-// #201), or hypotheses that were all dropped (issue #211). These are bounded per fingerprint and
+// truncated or malformed content, a request to a hosted provider that the client timed out on
+// after sending it (issue #201), or hypotheses that were all dropped (issue #211). These are bounded per fingerprint and
 // not left to a requeue backoff, which settles at a call every few minutes for ever. A changed fingerprint starts again from zero. A call that never
 // produced an answer (the provider is down, rate limited, or the key is
 // wrong) is not counted: it was not billed, and it must keep retrying so enrichment recovers on

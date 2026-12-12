@@ -212,12 +212,13 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		err = fmt.Errorf("calling Anthropic API: %w", err)
-		// Giving up on a request the provider already has is not the same as never reaching it.
+		// Giving up on a request the provider already has is not the same as never reaching it:
+		// Anthropic charges for it. The error is rebuilt without the request URL, because an
+		// unusable answer's text is shown on the Finding, where a plain error is only logged.
 		if llm.TimedOutAfterSend(ctx, sent(), err) {
-			return llm.Response{}, llm.Unusable(err)
+			return llm.Response{}, llm.Unusable(fmt.Errorf("gave up waiting for the Anthropic API after the request was sent: %w", llm.WithoutURL(err)))
 		}
-		return llm.Response{}, err
+		return llm.Response{}, fmt.Errorf("calling Anthropic API: %w", err)
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 

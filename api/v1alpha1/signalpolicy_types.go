@@ -199,7 +199,8 @@ type Webhook struct {
 type Budget struct {
 	// maxCalls is the maximum number of LLM enrichment calls allowed within one window. A call
 	// that got no answer at all (the provider was down, rate limited or unreachable) is not
-	// counted, so an outage does not use the budget up.
+	// counted, so an outage of that kind does not use the budget up. A request to a hosted
+	// provider that the client timed out on after sending it is counted, because it is billed.
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	MaxCalls int32 `json:"maxCalls"`

@@ -182,8 +182,7 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 		return llm.Response{}, fmt.Errorf("marshaling request: %w", err)
 	}
 
-	sendCtx, sent := llm.TrackSent(ctx)
-	httpReq, err := http.NewRequestWithContext(sendCtx, http.MethodPost, c.host+"/api/chat", bytes.NewReader(payload))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.host+"/api/chat", bytes.NewReader(payload))
 	if err != nil {
 		return llm.Response{}, fmt.Errorf("building request: %w", err)
 	}
@@ -191,12 +190,10 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		err = fmt.Errorf("calling Ollama API: %w", err)
-		// Giving up on a request the provider already has is not the same as never reaching it.
-		if llm.TimedOutAfterSend(ctx, sent(), err) {
-			return llm.Response{}, llm.Unusable(err)
-		}
-		return llm.Response{}, err
+		// A time limit that runs out here is a plain error, unlike in internal/llm/anthropic: a
+		// self-hosted model bills nothing, and one that is still loading or is busy is an outage
+		// to wait out, not an answer to count against the Finding.
+		return llm.Response{}, fmt.Errorf("calling Ollama API: %w", err)
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
@@ -207,12 +204,10 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 	respBody, err := llm.ReadResponse(httpResp.Body)
 	if err != nil {
 		tooLarge := errors.Is(err, llm.ErrResponseTooLarge)
-		timedOut := llm.TimedOutAfterSend(ctx, true, err)
 		err = fmt.Errorf("reading response (status %d): %w", httpResp.StatusCode, err)
-		// An oversized reply, and a reply the client stopped waiting for part way, count as an
-		// unusable answer. Any other read error is the connection failing part way, which a
-		// retry may well get past.
-		if answered && (tooLarge || timedOut) {
+		// Only an oversized reply counts as an unusable answer. Any other read error is the
+		// connection failing part way, which a retry may well get past.
+		if answered && tooLarge {
 			return llm.Response{}, llm.Unusable(err)
 		}
 		return llm.Response{}, err
