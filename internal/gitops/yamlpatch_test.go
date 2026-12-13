@@ -3,6 +3,8 @@ package gitops
 import (
 	"strings"
 	"testing"
+
+	yaml "go.yaml.in/yaml/v3"
 )
 
 func TestSetYAMLPath_NestedScalar(t *testing.T) {
@@ -60,5 +62,23 @@ func TestSetYAMLPath_EmptyDocument_Errors(t *testing.T) {
 	_, err := setYAMLPath([]byte(""), "image.tag", "v2.0.0")
 	if err == nil {
 		t.Fatal("expected an error for an empty document")
+	}
+}
+
+// The new value is always a string, whatever type the old one parsed as (issue #217).
+func TestSetYAMLPath_NewValueStaysAString(t *testing.T) {
+	for _, old := range []string{"1.25", "20240101", "true", "null", "", "!!float 1.25", `"1.25"`, "v1"} {
+		for _, value := range []string{"1.25.4", "1.26", "20250101", "null", "yes", "v2"} {
+			out, err := setYAMLPath([]byte("tag: "+old+"\n"), "tag", value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := yaml.Unmarshal(out, &got); err != nil {
+				t.Errorf("old %q, new %q: output %q does not parse: %v", old, value, out, err)
+			} else if got["tag"] != value {
+				t.Errorf("old %q, new %q: output %q reads back as %#v", old, value, out, got["tag"])
+			}
+		}
 	}
 }

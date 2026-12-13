@@ -25,6 +25,10 @@ func setYAMLPath(data []byte, path, value string) ([]byte, error) {
 		return nil, err
 	}
 	node.Value = value
+	// An image tag is a string. Keeping the old node's type would write "tag: !!float 1.25.4" over
+	// an unquoted 1.25, which does not parse.
+	node.Tag = "!!str"
+	node.Style &^= yaml.TaggedStyle
 
 	out, err := yaml.Marshal(&doc)
 	if err != nil {
