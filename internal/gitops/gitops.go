@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
 	"github.com/teerakarna/candor/internal/provider/trivy"
@@ -36,6 +37,20 @@ type Fix struct {
 	NewTag string
 }
 
+// The grammar of an image reference's repository and tag, as in github.com/distribution/reference.
+const (
+	domainLabel   = `[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?`
+	domain        = `(?:` + domainLabel + `(?:\.` + domainLabel + `)*|\[[a-fA-F0-9:]+\])(?::[0-9]+)?`
+	pathComponent = `[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*`
+
+	maxRepositoryLength = 255
+)
+
+var (
+	repositoryPattern = regexp.MustCompile(`^(?:` + domain + `/)?` + pathComponent + `(?:/` + pathComponent + `)*$`)
+	tagPattern        = regexp.MustCompile(`^\w[\w.-]{0,127}$`)
+)
+
 // ComputeFix derives a Fix for finding by re-fetching the raw signal object its
 // FindingSource.RefKind/RefName point at (see that field's doc comment: it exists precisely for
 // traceability back to raw evidence). Returns ok=false, not an error, whenever no concrete fix can
@@ -45,6 +60,9 @@ type Fix struct {
 //     codebase);
 //   - the source object no longer exists;
 //   - the report doesn't name an image repository/tag;
+//   - the repository, the current tag or the fixed version is not a valid image reference part.
+//     All three come from the scanner and go into the pull request title, the commit message and
+//     the GitOps values file, where a line break or "fixes #12" would take effect (issue #209);
 //   - the vulnerabilities driving this Finding don't agree on a single fixed version - a
 //     container image can carry multiple distinct vulnerable packages with different fixes, and
 //     bumping to any one of them would not actually resolve the finding. Only a report where every
@@ -69,10 +87,19 @@ func ComputeFix(ctx context.Context, c client.Client, finding *candorv1alpha1.Fi
 	if repository == "" || tag == "" {
 		return Fix{}, false, nil
 	}
+	if len(repository) > maxRepositoryLength || !repositoryPattern.MatchString(repository) || !tagPattern.MatchString(tag) {
+		logf.FromContext(ctx).Info("no fix: the report's repository or tag is not a valid image reference part",
+			"repository", repository, "tag", tag)
+		return Fix{}, false, nil
+	}
 
 	vulnerabilities, _, _ := unstructured.NestedSlice(u.Object, "report", "vulnerabilities")
 	fixedVersion, ok := uniformFixedVersion(vulnerabilities)
 	if !ok || fixedVersion == tag {
+		return Fix{}, false, nil
+	}
+	if !tagPattern.MatchString(fixedVersion) {
+		logf.FromContext(ctx).Info("no fix: the fixed version is not a valid image tag", "fixedVersion", fixedVersion)
 		return Fix{}, false, nil
 	}
 

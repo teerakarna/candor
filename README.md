@@ -209,7 +209,8 @@ Secret - no cluster-wide Secret access, ever.
 Candor's default write path is a pull request against your GitOps repo, never a direct cluster
 mutation. It only fires when a fix is independently, mechanically verifiable - today that means a
 Trivy `VulnerabilityReport` where every vulnerability agrees on one `fixedVersion` - regardless of
-what the LLM recommends. No such fix, no PR.
+what the LLM recommends. No such fix, no PR. The report's repository and tag, and the fixed
+version, must also be valid image reference parts, so a list such as `1.2.3, 2.0.0` gets no PR.
 
 GitHub and GitLab (SaaS or self-hosted) are both supported - set `gitOpsRepo.provider` to pick one
 (defaults to `github`) and `gitOpsRepo.host` if it's a self-hosted GitLab or a GitHub Enterprise

@@ -348,3 +348,54 @@ func TestPrBody_NoLineOfUntrustedTextStartsWithASlash(t *testing.T) {
 		t.Errorf("the text should still be there, marked rather than dropped. Body:\n%s", body)
 	}
 }
+
+// Issue #209: these values reach the pull request title, the commit message and the values file.
+func TestComputeFix_ValueThatIsNotAnImageReferencePart_NotOK(t *testing.T) {
+	const repo, tag, fixed = testRepository, testCurrentTag, testNewTag
+	for name, v := range map[string]struct{ repository, tag, fixed string }{
+		"closing keyword in fixed version": {repo, tag, "1.2.3 fixes #12"},
+		"line break in fixed version":      {repo, tag, "1.2.3\n\nfixes #12"},
+		"trailing line break":              {repo, tag, "1.2.3\n"},
+		"list of fixed versions":           {repo, tag, "1.2.3, 2.0.0"},
+		"mention in fixed version":         {repo, tag, "@someone"},
+		"tag over 128 characters":          {repo, tag, strings.Repeat("1", 129)},
+		"closing keyword in current tag":   {repo, "v1 closes #3", fixed},
+		"line break in repository":         {"foo/bar\nfixes #12", tag, fixed},
+		"space in repository":              {"foo/bar fixes", tag, fixed},
+		"tag inside repository":            {"foo/bar:latest", tag, fixed},
+		"repository over 255 characters":   {"foo/" + strings.Repeat("a", 252), tag, fixed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newFakeClient(t, vulnReport(v.repository, v.tag, v.fixed))
+			fix, ok, err := ComputeFix(context.Background(), c, testFinding("VulnerabilityReport", testRefName))
+			if err != nil {
+				t.Fatalf("ComputeFix: %v", err)
+			}
+			if ok {
+				t.Fatalf("expected ok=false, got %q", prTitle(fix))
+			}
+		})
+	}
+}
+
+func TestComputeFix_ValidImageReferenceParts_ComputesFix(t *testing.T) {
+	for _, repository := range []string{
+		"nginx",
+		"library/nginx",
+		testRepository,
+		"localhost:5000/foo/bar",
+		"Registry.Example.com/team/app__name/x-y.z--w",
+		"[2001:db8::1]:5000/foo",
+	} {
+		t.Run(repository, func(t *testing.T) {
+			c := newFakeClient(t, vulnReport(repository, "1.25.3-alpine_3.19", "_V2.0"))
+			_, ok, err := ComputeFix(context.Background(), c, testFinding("VulnerabilityReport", testRefName))
+			if err != nil {
+				t.Fatalf("ComputeFix: %v", err)
+			}
+			if !ok {
+				t.Fatal("expected ok=true")
+			}
+		})
+	}
+}
