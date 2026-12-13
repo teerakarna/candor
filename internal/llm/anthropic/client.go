@@ -201,7 +201,8 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 		return llm.Response{}, fmt.Errorf("marshaling request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/messages", bytes.NewReader(payload))
+	sendCtx, sent := llm.TrackSent(ctx)
+	httpReq, err := http.NewRequestWithContext(sendCtx, http.MethodPost, c.baseURL+"/v1/messages", bytes.NewReader(payload))
 	if err != nil {
 		return llm.Response{}, fmt.Errorf("building request: %w", err)
 	}
@@ -211,7 +212,20 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return llm.Response{}, fmt.Errorf("calling Anthropic API: %w", err)
+		// A request the provider already has, and then no response (the time limit ran out, or
+		// the connection was closed or reset), is not the same as never reaching it: Anthropic
+		// charges for it. An unusable answer's text is shown on the Finding, where other errors
+		// are only logged, so it says what kind of failure this was and leaves the addresses in
+		// the error for the log.
+		if llm.LostAfterSend(ctx, sent(), err) {
+			return llm.Response{}, llm.UnusableWithDetail(
+				fmt.Errorf("no response from the Anthropic API after the request was sent: %s", llm.TransportFailure(err)), err)
+		}
+		err = fmt.Errorf("calling Anthropic API: %w", err)
+		if !sent() {
+			return llm.Response{}, llm.NotBilled(err)
+		}
+		return llm.Response{}, err
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
@@ -221,13 +235,18 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	respBody, err := llm.ReadResponse(httpResp.Body)
 	if err != nil {
-		tooLarge := errors.Is(err, llm.ErrResponseTooLarge)
-		err = fmt.Errorf("reading response (status %d): %w", httpResp.StatusCode, err)
-		// Only an oversized reply counts as an unusable answer. Any other read error is the
-		// connection failing part way, which a retry may well get past.
-		if answered && tooLarge {
-			return llm.Response{}, llm.Unusable(err)
+		detail := fmt.Errorf("reading response (status %d): %w", httpResp.StatusCode, err)
+		// A success status means the model ran and the call is billed, whatever then went wrong
+		// with reading the reply: too large, cut off, or the time limit running out part way.
+		// As above, what is shown on the Finding carries no address.
+		if answered && ctx.Err() == nil {
+			if errors.Is(err, llm.ErrResponseTooLarge) {
+				return llm.Response{}, llm.Unusable(detail)
+			}
+			return llm.Response{}, llm.UnusableWithDetail(
+				fmt.Errorf("the reply from the Anthropic API could not be read to the end: %s", llm.TransportFailure(err)), detail)
 		}
+		err = detail
 		return llm.Response{}, err
 	}
 
@@ -240,7 +259,15 @@ func (c *Client) Enrich(ctx context.Context, req llm.Request) (llm.Response, err
 
 	if !answered {
 		if resp.Error != nil {
-			return llm.Response{}, fmt.Errorf("anthropic API error (status %d, type %s): %s", httpResp.StatusCode, resp.Error.Type, resp.Error.Message)
+			// Anthropic's own error reply: a failed request, which it does not charge for. Only a
+			// rate limit or a fault on its side gives the budget unit back: a rejected key or an
+			// invalid request will be rejected again, and must not be retried with nothing
+			// counting it.
+			apiErr := fmt.Errorf("anthropic API error (status %d, type %s): %s", httpResp.StatusCode, resp.Error.Type, resp.Error.Message)
+			if llm.Transient(httpResp.StatusCode) {
+				return llm.Response{}, llm.NotBilled(apiErr)
+			}
+			return llm.Response{}, apiErr
 		}
 		return llm.Response{}, fmt.Errorf("anthropic API returned status %d", httpResp.StatusCode)
 	}
