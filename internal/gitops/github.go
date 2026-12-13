@@ -68,6 +68,22 @@ func (o *GitHubOpener) Open(ctx context.Context, token string, repo *candorv1alp
 		return "", fmt.Errorf("getting base ref heads/%s: %w", base, err)
 	}
 
+	// Read and patch before creating the branch, so a file that cannot be patched leaves no
+	// branch behind in the target repo.
+	content, _, _, err := client.Repositories.GetContents(ctx, repo.Owner, repo.Repo, repo.Path, &github.RepositoryContentGetOptions{Ref: base})
+	if err != nil {
+		return "", fmt.Errorf("getting %s: %w", repo.Path, err)
+	}
+	raw, err := content.GetContent()
+	if err != nil {
+		return "", fmt.Errorf("decoding %s: %w", repo.Path, err)
+	}
+
+	patched, err := setYAMLPath([]byte(raw), repo.YAMLPath, fix.NewTag)
+	if err != nil {
+		return "", fmt.Errorf("patching %s at %s: %w", repo.Path, repo.YAMLPath, err)
+	}
+
 	// Fingerprint-suffixed, not just the Finding name: NeedsEnrichment only lets this run once per
 	// distinct fingerprint, but a Finding can go through several fixes over its lifetime (content
 	// changes, gets fixed, recurs differently) and each needs its own branch rather than colliding
@@ -85,20 +101,6 @@ func (o *GitHubOpener) Open(ctx context.Context, token string, repo *candorv1alp
 		SHA: baseRef.GetObject().GetSHA(),
 	}); err != nil && !isRefAlreadyExists(err) {
 		return "", fmt.Errorf("creating branch %s: %w", branch, err)
-	}
-
-	content, _, _, err := client.Repositories.GetContents(ctx, repo.Owner, repo.Repo, repo.Path, &github.RepositoryContentGetOptions{Ref: base})
-	if err != nil {
-		return "", fmt.Errorf("getting %s: %w", repo.Path, err)
-	}
-	raw, err := content.GetContent()
-	if err != nil {
-		return "", fmt.Errorf("decoding %s: %w", repo.Path, err)
-	}
-
-	patched, err := setYAMLPath([]byte(raw), repo.YAMLPath, fix.NewTag)
-	if err != nil {
-		return "", fmt.Errorf("patching %s at %s: %w", repo.Path, repo.YAMLPath, err)
 	}
 
 	title := prTitle(fix)

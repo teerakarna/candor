@@ -105,3 +105,46 @@ func TestSetYAMLPath_KeepsSingleQuotes(t *testing.T) {
 		t.Errorf("output = %q, want %q", out, want)
 	}
 }
+
+// Documents other than the patched one are written back byte for byte (issue #220).
+func TestSetYAMLPath_KeepsOtherDocuments(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"tag: v1\n---\nkind: Second\n", "tag: v2\n---\nkind: Second\n"},
+		{"kind: First\n---\ntag: v1\n---\nkind: Third\n", "kind: First\n---\ntag: v2\n---\nkind: Third\n"},
+		{"---\ntag: v1\n", "---\ntag: v2\n"},
+		{"tag: v1\n---\n", "tag: v2\n---\n"},
+		{"tag: v1\n---\n---\nkind: X\n", "tag: v2\n---\n---\nkind: X\n"},
+		{"tag: v1\n---\n# only a comment\n", "tag: v2\n---\n# only a comment\n"},
+		{"kind: A\nnote: |\n  ----\n  --- not a marker\n---\ntag: v1\n", "kind: A\nnote: |\n  ----\n  --- not a marker\n---\ntag: v2\n"},
+		{"kind:   First   # odd spacing\n---\ntag: v1\n", "kind:   First   # odd spacing\n---\ntag: v2\n"},
+		{"kind: ConfigMap\ndata:\n  fmt: |\n    %h %l %u\n---\nimage: x\ntag: v1\n", "kind: ConfigMap\ndata:\n  fmt: |\n    %h %l %u\n---\nimage: x\ntag: v2\n"},
+		{"tag: v1\r\n---\r\nkind: X\r\n", "tag: v2\r\n---\r\nkind: X\r\n"},
+		{"%YAML 1.1\n---\ntag: v1\n", "%YAML 1.1\n---\ntag: v2\n"},
+		{"kind: A\n...\n%YAML 1.1\n---\ntag: v1\n", "kind: A\n...\n%YAML 1.1\n---\ntag: v2\n"},
+		{"tag: v1\n...\n%YAML 1.1\n---\nkind: X\n", "tag: v2\n...\n%YAML 1.1\n---\nkind: X\n"},
+		{"kind: A\n...\n%TAG !e! tag:example.com,2000:\n---\ntag: !e!x v1\n", "kind: A\n...\n%TAG !e! tag:example.com,2000:\n---\ntag: v2\n"},
+	} {
+		out, err := setYAMLPath([]byte(tc.in), "tag", "v2")
+		if err != nil {
+			t.Fatalf("input %q: %v", tc.in, err)
+		}
+		if string(out) != tc.want {
+			t.Errorf("input %q: output = %q, want %q", tc.in, out, tc.want)
+		}
+	}
+}
+
+func TestSetYAMLPath_PathInSeveralDocuments_Errors(t *testing.T) {
+	if _, err := setYAMLPath([]byte("tag: v1\n---\ntag: v1\n"), "tag", "v2"); err == nil {
+		t.Fatal("expected an error when the path is in more than one document")
+	}
+}
+
+// A document that does not parse might hold the path too, so the whole patch is refused.
+func TestSetYAMLPath_BrokenDocument_Errors(t *testing.T) {
+	for _, in := range []string{"key: [unclosed\n", "tag: v1\n---\nkey: [unclosed\n", "tag: v1\n...\ntag: v1\n"} {
+		if _, err := setYAMLPath([]byte(in), "tag", "v2"); err == nil || !strings.Contains(err.Error(), "parsing yaml") {
+			t.Errorf("input %q: err = %v, want a parse error", in, err)
+		}
+	}
+}
