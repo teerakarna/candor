@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4](https://github.com/teerakarna/candor/compare/v0.3.3...v0.3.4) (2026-12-13)
+
+
+### Fixed
+
+* **gitops:** propose a fix only for valid image references ([#215](https://github.com/teerakarna/candor/issues/215)) ([cbbea49](https://github.com/teerakarna/candor/commit/cbbea4979bc1883dbac653864cbe2dc22cae6c4a)), closes [#209](https://github.com/teerakarna/candor/issues/209)
+
 ## [0.3.3](https://github.com/teerakarna/candor/compare/v0.3.2...v0.3.3) (2026-12-13)
 
 
