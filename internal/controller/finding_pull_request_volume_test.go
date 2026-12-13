@@ -63,7 +63,7 @@ func TestFindingReconciler_ProposePullRequestCostRegression(t *testing.T) {
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(n)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(n)}
 
 	ctx := context.Background()
 	for _, f := range findings {
@@ -106,7 +106,7 @@ func TestFindingReconciler_ProposePullRequest_PanicSwitchMidRun_StopsSubsequentA
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(n)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(n)}
 	ctx := context.Background()
 
 	// First half: Active mode, pull requests open normally.

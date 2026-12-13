@@ -139,7 +139,7 @@ type GitOpsRepo struct {
 	// yamlPath is a dot-separated path to the tag field within the YAML document at Path, e.g.
 	// "image.tag". Kept deliberately narrow to a single scalar replacement - not a general
 	// templating or Kustomize/Helm-aware patch - because that's the only fix this slice computes
-	// (see internal/gitops.ComputeFix); broader patch generation is out of scope until a real need
+	// (see FindingReconciler.ComputeFix); broader patch generation is out of scope until a real need
 	// for it exists.
 	// +required
 	YAMLPath string `json:"yamlPath"`
