@@ -13,6 +13,7 @@ package gitops
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -101,13 +102,19 @@ func prTitle(fix Fix) string {
 // there in the PR.
 func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Candor detected: %s\n\n", finding.Spec.Summary)
-	fmt.Fprintf(&b, "Bumps `%s` from `%s` to `%s`.\n", fix.Repository, fix.CurrentTag, fix.NewTag)
+	// The summary comes from a scanner or a webhook sender, the image reference and versions from
+	// a scanner's report, and each cause and rationale from the model. None of it is written as
+	// markdown: it goes in code blocks and code spans, where an @mention notifies nobody, a link
+	// or image does not render, and an unclosed fence or emphasis marker cannot swallow the rest
+	// of the description (issue #198).
+	fmt.Fprintf(&b, "Candor detected:\n\n%s\n\n", codeBlock(finding.Spec.Summary))
+	fmt.Fprintf(&b, "Bumps %s from %s to %s.\n", codeSpan(fix.Repository), codeSpan(fix.CurrentTag), codeSpan(fix.NewTag))
 
 	if len(finding.Status.Hypotheses) > 0 {
-		b.WriteString("\nRanked hypotheses:\n\n")
-		for _, h := range finding.Status.Hypotheses {
-			fmt.Fprintf(&b, "- **%s** (%d%% confidence): %s\n", h.Cause, h.Confidence, h.Rationale)
+		b.WriteString("\nRanked hypotheses:\n")
+		for i, h := range finding.Status.Hypotheses {
+			fmt.Fprintf(&b, "\n%d. %d%% confidence\n\n%s\n", i+1, h.Confidence,
+				codeBlock("Cause: "+h.Cause+"\nRationale: "+h.Rationale))
 		}
 	}
 
@@ -119,6 +126,71 @@ func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 	fmt.Fprintf(&b, "\nOpened automatically by [Candor](https://github.com/teerakarna/candor) for Finding `%s/%s` (fingerprint `%s`).\n",
 		finding.Namespace, finding.Name, shortFingerprint(finding.Status.Fingerprint))
 	return b.String()
+}
+
+// maxBacktickRun is the longest run of backticks kept in untrusted text. A code block's fence
+// has to be longer than any run inside it and is written twice, so without a limit a text made
+// of backticks takes three times its own size and can push the description past what the forge
+// accepts.
+const maxBacktickRun = 16
+
+var longBacktickRun = regexp.MustCompile(fmt.Sprintf("`{%d,}", maxBacktickRun+1))
+
+// capBacktickRuns cuts every longer run of backticks in s down to maxBacktickRun.
+func capBacktickRuns(s string) string {
+	return longBacktickRun.ReplaceAllLiteralString(s, strings.Repeat("`", maxBacktickRun))
+}
+
+// longestBacktickRun is the length of the longest run of consecutive backticks in s.
+func longestBacktickRun(s string) int {
+	longest, run := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			run++
+			longest = max(longest, run)
+		} else {
+			run = 0
+		}
+	}
+	return longest
+}
+
+// codeBlock wraps untrusted text in a fenced code block whose fence is longer than any run of
+// backticks in the text, so nothing in the text can close it. Carriage returns are dropped: a
+// bare one is a line ending in markdown.
+func codeBlock(s string) string {
+	s = capBacktickRuns(strings.ReplaceAll(s, "\r", ""))
+	// GitLab runs a line that starts with a slash as a quick action (/approve, /merge, /assign)
+	// when a merge request is created, as the token's user. It is documented to skip code blocks,
+	// but that is not something to rest on for text an attacker controls, so such a line gets a
+	// visible backslash in front and is no longer a command wherever it ends up.
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "/") {
+			lines[i] = `\` + line
+		}
+	}
+	s = strings.Join(lines, "\n")
+	fence := strings.Repeat("`", max(3, longestBacktickRun(s)+1))
+	return fence + "text\n" + s + "\n" + fence
+}
+
+// codeSpan wraps a short untrusted value in an inline code span. Line breaks become spaces,
+// because a blank line would end the paragraph and the span with it, and the delimiter is longer
+// than any run of backticks in the value.
+func codeSpan(s string) string {
+	s = capBacktickRuns(strings.Join(strings.Fields(s), " "))
+	delim := strings.Repeat("`", longestBacktickRun(s)+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		// A span cannot start or end with a backtick next to its delimiter; one space each side
+		// is stripped again when it renders.
+		s = " " + s + " "
+	}
+	if s == "" {
+		// An empty span would render as the bare delimiters.
+		s = " "
+	}
+	return delim + s + delim
 }
 
 // shortFingerprint truncates a fingerprint hash for use in a branch name - full-length is
