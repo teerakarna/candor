@@ -25,6 +25,19 @@ func setYAMLPath(data []byte, path, value string) ([]byte, error) {
 		return nil, err
 	}
 	node.Value = value
+	// An image tag is a string. Keeping the old node's type would write "tag: !!float 1.25.4" over
+	// an unquoted 1.25, which does not parse.
+	node.Tag = "!!str"
+	node.Style &^= yaml.TaggedStyle
+	// The encoder quotes words such as "on", which YAML 1.1 readers take as booleans, only when it
+	// encodes a Go string, so take its choice of quoting from there.
+	var encoded yaml.Node
+	if err := encoded.Encode(value); err != nil {
+		return nil, fmt.Errorf("encoding value: %w", err)
+	}
+	if node.Style == 0 {
+		node.Style = encoded.Style
+	}
 
 	out, err := yaml.Marshal(&doc)
 	if err != nil {
