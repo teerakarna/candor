@@ -280,12 +280,17 @@ func TestFindingReconciler_NoAnswer_DoesNotSpendBudget(t *testing.T) {
 		return got.Status.BudgetCallsUsed
 	}
 
+	gauge := metrics.BudgetCallsUsed.WithLabelValues(policy.Namespace, policy.Name)
+
 	wait := noAnswerRetryBase
 	for i := range 6 {
 		h.reconcile()
 		h.wantCalls(int32(i + 1))
 		if got := used(); got != 0 {
 			t.Fatalf("BudgetCallsUsed = %d after %d calls with no answer, want 0", got, i+1)
+		}
+		if got := testutil.ToFloat64(gauge); got != 0 {
+			t.Fatalf("budget_calls_used gauge = %v after a refund, want 0", got)
 		}
 		h.now = h.now.Add(wait)
 		wait = min(wait*2, noAnswerRetryMax)
@@ -770,6 +775,35 @@ func TestFindingReconciler_UnusableAnswer_NoRetryOnceResolved(t *testing.T) {
 		t.Errorf("RequeueAfter = %v for a resolved Finding, want 0", res.RequeueAfter)
 	}
 	h.wantCalls(1)
+}
+
+// The same after a call that got no answer: it is neither made again nor rescheduled, and does
+// not take budget from live Findings at each new window. A Finding that recurs is retried.
+func TestFindingReconciler_NoAnswer_NoRetryOnceResolved(t *testing.T) {
+	policy := testPolicy(3)
+	h := newRetryHarness(t, &countingLLM{err: errors.New("simulated 504 page from a proxy")}, policy)
+	h.reconcile()
+	setOutcome := func(outcome string) {
+		t.Helper()
+		f := h.finding()
+		f.Status.VerificationOutcome = outcome
+		if err := h.c.Status().Update(context.Background(), f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setOutcome(signal.VerificationResolved)
+	for range 3 {
+		h.now = h.now.Add(noAnswerRetryMax)
+		if res := h.reconcile(); res.RequeueAfter != 0 {
+			t.Fatalf("RequeueAfter = %v for a resolved Finding, want 0", res.RequeueAfter)
+		}
+	}
+	h.wantCalls(1)
+
+	setOutcome(signal.VerificationRecurred)
+	h.reconcile()
+	h.wantCalls(2)
 }
 
 // A retry that comes due while the budget is spent is looked at again, not dropped.

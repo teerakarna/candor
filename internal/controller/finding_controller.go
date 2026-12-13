@@ -90,8 +90,8 @@ const maxEnrichAttemptsTotal = maxEnrichAttempts + 7
 
 // noAnswerRetryBase and noAnswerRetryMax bound the wait after a call that got no answer at all
 // (the provider is down, rate limited or unreachable). The wait doubles from the base with each
-// call in a row that gets none, up to the max, and the Finding keeps being retried for as long as
-// it takes. It replaces controller-runtime's own backoff for this case, which starts at
+// call in a row that gets none, up to the max, and the Finding keeps being retried until it is
+// answered or resolved. It replaces controller-runtime's own backoff for this case, which starts at
 // milliseconds: five calls inside a second do nothing for a provider that is down (issue #200).
 const (
 	noAnswerRetryBase = 30 * time.Second
@@ -342,15 +342,22 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 		}
 	}
 
-	// Checked before the budget, so a Finding that is waiting for its next attempt, or will get
-	// no more, does not spend a budget unit on a call that is not going to be made.
+	// Looked up first, since it also drops an entry left by earlier content.
+	noAnswerWait := r.noAnswerWait(key, finding)
+	_, waitingOnProvider := r.noAnswer.Load(key)
+
+	// Retries stop at the total. They are also not spent on a Finding that has since been
+	// resolved, whether the last call gave an unusable answer or none at all: nobody is waiting
+	// on an analysis of it. The no-answer entry is kept, so a Finding that recurs is retried.
+	retrying := failure.Attempts > 0 || waitingOnProvider
+	if failure.Attempts >= maxEnrichAttemptsTotal || (retrying && finding.Status.VerificationOutcome == signal.VerificationResolved) {
+		metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted").Inc()
+		return ctrl.Result{}, true, nil
+	}
+
+	// Checked before the budget, so a Finding that is waiting for its next attempt does not spend
+	// a budget unit on a call that is not going to be made.
 	if failure.Attempts > 0 {
-		// Retries stop at the total. They are also not spent on a Finding that has since been
-		// resolved: nobody is waiting on an analysis of it.
-		if failure.Attempts >= maxEnrichAttemptsTotal || finding.Status.VerificationOutcome == signal.VerificationResolved {
-			metrics.EnrichmentSkippedTotal.WithLabelValues("retries_exhausted").Inc()
-			return ctrl.Result{}, true, nil
-		}
 		retryAt := failure.LastAttemptTime.Add(enrichRetryDelay(failure.Attempts))
 		if wait := retryAt.Sub(r.now()); wait > 0 {
 			return ctrl.Result{RequeueAfter: wait}, true, nil
@@ -359,8 +366,8 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 
 	// Also before the budget, and for the same reason: the provider gave no answer last time and
 	// the wait before asking it again has not passed.
-	if wait := r.noAnswerWait(key, finding); wait > 0 {
-		return ctrl.Result{RequeueAfter: wait}, true, nil
+	if noAnswerWait > 0 {
+		return ctrl.Result{RequeueAfter: noAnswerWait}, true, nil
 	}
 
 	budgetSpent := false
@@ -382,8 +389,7 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 				"enrichment for %s/%s skipped - budget exhausted (%d/%d calls this window)",
 				finding.Namespace, finding.Name, policy.Status.BudgetCallsUsed, policy.Spec.Budget.MaxCalls)
 			held := ctrl.Result{}
-			_, waitingOnProvider := r.noAnswer.Load(key)
-			if failure.Attempts > 0 || waitingOnProvider {
+			if retrying {
 				// A retry was due and its own requeue has been used up, so schedule another look.
 				// A first attempt held by the budget waits for the next event or resync, as it
 				// always has.
@@ -428,6 +434,8 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 			if budgetSpent && llm.IsNotBilled(err) {
 				if refundErr := signal.RefundBudget(ctx, r.Client, policy); refundErr != nil {
 					log.Error(refundErr, "could not give back the budget unit for a call that got no answer")
+				} else {
+					metrics.BudgetCallsUsed.WithLabelValues(policy.Namespace, policy.Name).Set(float64(policy.Status.BudgetCallsUsed))
 				}
 			}
 			return ctrl.Result{RequeueAfter: r.recordNoAnswer(key, finding)}, true, nil
@@ -635,8 +643,7 @@ func (r *FindingReconciler) markEnrichPending(ctx context.Context, finding *cand
 //     backoff after a returned error) gets a genuine second chance once the condition clears.
 //
 // Only a real error opening the pull request (or reading its prerequisites) is returned from this
-// function, so the reconcile retries with controller-runtime's own backoff - the same posture as
-// an LLM.Enrich call that never got an answer.
+// function, so the reconcile retries with controller-runtime's own backoff.
 func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *candorv1alpha1.Finding, policy *candorv1alpha1.SignalPolicy) error {
 	log := logf.FromContext(ctx)
 

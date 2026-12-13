@@ -1524,7 +1524,7 @@
     {
       "id": 11,
       "title": "AI call errors (24h)",
-      "description": "candor_llm_calls_total with result error (no answer) or invalid (an answer that could not be used). Findings that could not be analysed.",
+      "description": "candor_llm_calls_total with result error (no answer), invalid (an answer that could not be used) or empty (no usable hypothesis). Calls that produced no analysis.",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -1583,7 +1583,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "floor(sum(increase(candor_llm_calls_total{result=~\"error|invalid\"}[24h])) or vector(0))",
+          "expr": "floor(sum(increase(candor_llm_calls_total{result=~\"error|invalid|empty\"}[24h])) or vector(0))",
           "instant": true,
           "range": false
         }

@@ -117,7 +117,7 @@ type Hypothesis struct {
 // to be assumed billed, and gave nothing to store: an answer that was cut off, malformed or too
 // large, an answer whose hypotheses were all dropped, or a request to a hosted provider that was
 // sent and got no response. A call that got no answer at all (the provider was down, rate limited, or rejected
-// the key) is not counted here: it is retried with a growing delay and never given up on.
+// the key) is not counted here: it is retried with a growing delay until the Finding is resolved.
 type EnrichmentFailure struct {
 	// fingerprint is the Finding's Fingerprint the counted calls were made for.
 	// +required
