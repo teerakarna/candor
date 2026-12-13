@@ -13,6 +13,7 @@ package gitops
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -127,6 +128,19 @@ func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 	return b.String()
 }
 
+// maxBacktickRun is the longest run of backticks kept in untrusted text. A code block's fence
+// has to be longer than any run inside it and is written twice, so without a limit a text made
+// of backticks takes three times its own size and can push the description past what the forge
+// accepts.
+const maxBacktickRun = 16
+
+var longBacktickRun = regexp.MustCompile(fmt.Sprintf("`{%d,}", maxBacktickRun+1))
+
+// capBacktickRuns cuts every longer run of backticks in s down to maxBacktickRun.
+func capBacktickRuns(s string) string {
+	return longBacktickRun.ReplaceAllLiteralString(s, strings.Repeat("`", maxBacktickRun))
+}
+
 // longestBacktickRun is the length of the longest run of consecutive backticks in s.
 func longestBacktickRun(s string) int {
 	longest, run := 0, 0
@@ -145,7 +159,7 @@ func longestBacktickRun(s string) int {
 // backticks in the text, so nothing in the text can close it. Carriage returns are dropped: a
 // bare one is a line ending in markdown.
 func codeBlock(s string) string {
-	s = strings.ReplaceAll(s, "\r", "")
+	s = capBacktickRuns(strings.ReplaceAll(s, "\r", ""))
 	// GitLab runs a line that starts with a slash as a quick action (/approve, /merge, /assign)
 	// when a merge request is created, as the token's user. It is documented to skip code blocks,
 	// but that is not something to rest on for text an attacker controls, so such a line gets a
@@ -165,7 +179,7 @@ func codeBlock(s string) string {
 // because a blank line would end the paragraph and the span with it, and the delimiter is longer
 // than any run of backticks in the value.
 func codeSpan(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
+	s = capBacktickRuns(strings.Join(strings.Fields(s), " "))
 	delim := strings.Repeat("`", longestBacktickRun(s)+1)
 	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
 		// A span cannot start or end with a backtick next to its delimiter; one space each side

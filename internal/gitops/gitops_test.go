@@ -309,6 +309,27 @@ func TestCodeSpan(t *testing.T) {
 	}
 }
 
+// A text made of backticks must not be tripled by the fences around it.
+func TestPrBody_LongBacktickRunsDoNotGrowTheBody(t *testing.T) {
+	long := strings.Repeat("`", 8192)
+	finding := testFinding("VulnerabilityReport", "r1")
+	finding.Spec.Summary = long
+	for range 3 {
+		finding.Status.Hypotheses = append(finding.Status.Hypotheses,
+			candorv1alpha1.Hypothesis{Cause: "c", Confidence: 50, Rationale: long})
+	}
+
+	body := prBody(Fix{Repository: long, CurrentTag: long, NewTag: long}, finding)
+
+	if len(body) > 2000 {
+		t.Errorf("body is %d bytes, want the runs cut", len(body))
+	}
+	if got := longestBacktickRun(body); got != maxBacktickRun+1 {
+		t.Errorf("longest backtick run = %d, want a fence of %d around the cut text", got, maxBacktickRun+1)
+	}
+	outsideCode(t, body)
+}
+
 func TestPrBody_NoLineOfUntrustedTextStartsWithASlash(t *testing.T) {
 	const hostile = "/approve\n  /merge\n```\n/assign @octocat\r\n\t/close"
 	fix := Fix{Repository: "/label ~x", CurrentTag: "/approve", NewTag: "v2"}
