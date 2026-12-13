@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3](https://github.com/teerakarna/candor/compare/v0.3.2...v0.3.3) (2026-12-13)
+
+
+### Fixed
+
+* **dev:** make dev-up deploy the image it built ([#204](https://github.com/teerakarna/candor/issues/204)) ([88137ef](https://github.com/teerakarna/candor/commit/88137efacbcd100db4b08d654eb9625e1829f99b))
+* **enrich:** count every billed call once, and none that got no answer ([#213](https://github.com/teerakarna/candor/issues/213)) ([ffbde72](https://github.com/teerakarna/candor/commit/ffbde727fd43ec074ebf2ed818b83ed9e40cd35d))
+* **gitops:** keep scanner and model text out of the PR description's markup ([#210](https://github.com/teerakarna/candor/issues/210)) ([ab41664](https://github.com/teerakarna/candor/commit/ab416646a95bcde4167f84082abc24a3eae95815))
+
 ## [0.3.2](https://github.com/teerakarna/candor/compare/v0.3.1...v0.3.2) (2026-12-11)
 
 
