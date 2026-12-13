@@ -29,6 +29,15 @@ func setYAMLPath(data []byte, path, value string) ([]byte, error) {
 	// an unquoted 1.25, which does not parse.
 	node.Tag = "!!str"
 	node.Style &^= yaml.TaggedStyle
+	// The encoder quotes words such as "on", which YAML 1.1 readers take as booleans, only when it
+	// encodes a Go string, so take its choice of quoting from there.
+	var encoded yaml.Node
+	if err := encoded.Encode(value); err != nil {
+		return nil, fmt.Errorf("encoding value: %w", err)
+	}
+	if node.Style == 0 {
+		node.Style = encoded.Style
+	}
 
 	out, err := yaml.Marshal(&doc)
 	if err != nil {

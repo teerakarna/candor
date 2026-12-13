@@ -82,3 +82,26 @@ func TestSetYAMLPath_NewValueStaysAString(t *testing.T) {
 		}
 	}
 }
+
+// Helm and Kustomize read YAML 1.1, where these words are booleans unless quoted.
+func TestSetYAMLPath_QuotesOldBooleans(t *testing.T) {
+	for _, value := range []string{"yes", "on", "off", "y"} {
+		out, err := setYAMLPath([]byte("tag: v1\n"), "tag", value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "tag: \"" + value + "\"\n"; string(out) != want {
+			t.Errorf("output = %q, want %q", out, want)
+		}
+	}
+}
+
+func TestSetYAMLPath_KeepsSingleQuotes(t *testing.T) {
+	out, err := setYAMLPath([]byte("tag: '1.25'\n"), "tag", "1.26")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "tag: '1.26'\n"; string(out) != want {
+		t.Errorf("output = %q, want %q", out, want)
+	}
+}
