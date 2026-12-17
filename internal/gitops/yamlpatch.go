@@ -35,6 +35,14 @@ func setYAMLPath(data []byte, path, value string) ([]byte, error) {
 		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("parsing yaml: a document after \"...\" must start with \"---\"")
 		}
+		// Comments after "..." would be read into the document and written twice, once by the
+		// encoder and once with the kept end, so take the document from the text before "...".
+		if end := documentEndAt(part); end < len(part) {
+			d = yaml.Node{}
+			if err := yaml.Unmarshal(part[:end], &d); err != nil {
+				return nil, fmt.Errorf("parsing yaml: %w", err)
+			}
+		}
 		if len(d.Content) == 0 {
 			continue
 		}
@@ -150,14 +158,19 @@ func documentHeader(part []byte) []byte {
 
 // documentEnd returns part from its "..." line on, or nothing if it has none.
 func documentEnd(part []byte) []byte {
+	return part[documentEndAt(part):]
+}
+
+// documentEndAt returns where part's "..." line starts, or len(part) if it has none.
+func documentEndAt(part []byte) int {
 	for i := 0; i < len(part); {
 		line := nextLine(part, i)
 		if isMarker(line, "...") {
-			return part[i:]
+			return i
 		}
 		i += len(line)
 	}
-	return nil
+	return len(part)
 }
 
 // nextLine returns the line of data that starts at i, with its newline.

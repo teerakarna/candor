@@ -123,6 +123,9 @@ func TestSetYAMLPath_KeepsOtherDocuments(t *testing.T) {
 		{"kind: A\n...\n%YAML 1.1\n---\ntag: v1\n", "kind: A\n...\n%YAML 1.1\n---\ntag: v2\n"},
 		{"tag: v1\n...\n%YAML 1.1\n---\nkind: X\n", "tag: v2\n...\n%YAML 1.1\n---\nkind: X\n"},
 		{"kind: A\n...\n%TAG !e! tag:example.com,2000:\n---\ntag: !e!x v1\n", "kind: A\n...\n%TAG !e! tag:example.com,2000:\n---\ntag: v2\n"},
+		{"tag: v1\n...\n# c\n---\nkind: X\n", "tag: v2\n...\n# c\n---\nkind: X\n"},
+		{"kind: A\n---\ntag: v1\n...\n# trailing\n", "kind: A\n---\ntag: v2\n...\n# trailing\n"},
+		{"tag: v1\r\n...\r\n# c\r\n---\r\nkind: X\r\n", "tag: v2\r\n...\r\n# c\r\n---\r\nkind: X\r\n"},
 	} {
 		out, err := setYAMLPath([]byte(tc.in), "tag", "v2")
 		if err != nil {
