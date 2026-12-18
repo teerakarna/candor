@@ -68,6 +68,22 @@ func (o *GitLabOpener) Open(ctx context.Context, token string, repo *candorv1alp
 		base = defaultBaseBranch
 	}
 
+	// Read and patch before creating the branch, so a file that cannot be patched leaves no
+	// branch behind in the target repo.
+	file, _, err := client.RepositoryFiles.GetFile(project, repo.Path, &gitlab.GetFileOptions{Ref: &base}, gitlab.WithContext(ctx))
+	if err != nil {
+		return "", fmt.Errorf("getting %s: %w", repo.Path, err)
+	}
+	raw, err := decodeFileContent(file)
+	if err != nil {
+		return "", fmt.Errorf("decoding %s: %w", repo.Path, err)
+	}
+
+	patched, err := setYAMLPath(raw, repo.YAMLPath, fix.NewTag)
+	if err != nil {
+		return "", fmt.Errorf("patching %s at %s: %w", repo.Path, repo.YAMLPath, err)
+	}
+
 	// Fingerprint-suffixed and treated as idempotent - see GitHubOpener.Open's own comment on this
 	// branch name for the full reasoning (a retry after an earlier attempt got partway through must
 	// proceed past an already-existing branch, not fail permanently).
@@ -82,20 +98,6 @@ func (o *GitLabOpener) Open(ctx context.Context, token string, repo *candorv1alp
 		Ref:    &base,
 	}, gitlab.WithContext(ctx)); err != nil && !isBranchAlreadyExists(err) {
 		return "", fmt.Errorf("creating branch %s: %w", branch, err)
-	}
-
-	file, _, err := client.RepositoryFiles.GetFile(project, repo.Path, &gitlab.GetFileOptions{Ref: &base}, gitlab.WithContext(ctx))
-	if err != nil {
-		return "", fmt.Errorf("getting %s: %w", repo.Path, err)
-	}
-	raw, err := decodeFileContent(file)
-	if err != nil {
-		return "", fmt.Errorf("decoding %s: %w", repo.Path, err)
-	}
-
-	patched, err := setYAMLPath(raw, repo.YAMLPath, fix.NewTag)
-	if err != nil {
-		return "", fmt.Errorf("patching %s at %s: %w", repo.Path, repo.YAMLPath, err)
 	}
 
 	title := prTitle(fix)

@@ -255,3 +255,20 @@ func TestIsRefAlreadyExists(t *testing.T) {
 		t.Error("isRefAlreadyExists() = true for a non-GitHub error, want false")
 	}
 }
+
+func TestGitHubOpener_Open_UnpatchableFile_CreatesNoBranch(t *testing.T) {
+	fake := &fakeGitHub{t: t, baseSHA: testBaseSHA}
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+
+	repo := testRepo()
+	repo.YAMLPath = "image.missing"
+	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
+
+	if _, err := (&GitHubOpener{BaseURL: srv.URL + "/"}).Open(t.Context(), "test-token", repo, fix, testFindingForPR()); err == nil {
+		t.Fatal("expected an error for a path the file does not have")
+	}
+	if fake.gotBranchRef != "" {
+		t.Errorf("created branch %q for a file that could not be patched", fake.gotBranchRef)
+	}
+}
