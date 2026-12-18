@@ -138,6 +138,14 @@ type FindingReconciler struct {
 	// says - the same "not configured, so skip" stance LLM being nil already takes for enrichment.
 	GitOps gitops.Opener
 
+	// ComputeFix derives the fix a pull request carries from the Finding's raw signal, never from
+	// the LLM. nil means there is no fix source, so ProposePullRequest is never attempted - the same
+	// "not configured, so skip" stance as GitOps. No signal Candor reads today names a fixed image
+	// tag: a Trivy fixedVersion is a package version inside the image, not an image tag (issue
+	// #216), and a real source is tracked in issue #223. Tests set it to reach the pull request
+	// path.
+	ComputeFix func(context.Context, client.Client, *candorv1alpha1.Finding) (gitops.Fix, bool, error)
+
 	// Recorder emits Kubernetes Events on state transitions worth an operator's attention (budget
 	// exhaustion, a pull request opened or its own budget exhausted). Required if LLM is set - see
 	// SetupWithManager.
@@ -622,12 +630,12 @@ func (r *FindingReconciler) markEnrichPending(ctx context.Context, finding *cand
 // tryProposePullRequest attempts ProposePullRequest for finding's top hypothesis. It is a no-op -
 // silently degrading to Notify, which internal/signal.Ingest already queued for this Finding onto
 // notify's shared async pool (best-effort - it may still be in flight, or dropped if that pool was
-// saturated, not a guaranteed-delivered fact) - whenever any precondition isn't met: GitOps isn't
-// wired up, policy has no GitOpsRepo, the top
+// saturated, not a guaranteed-delivered fact) - whenever any precondition isn't met: GitOps or
+// ComputeFix isn't wired up, policy has no GitOpsRepo, the top
 // hypothesis didn't recommend it, this exact fingerprint was already attempted, the OperatingPolicy
 // panic switch is in Audit mode (docs/design.md:189, checked first and before either budget is
 // touched, so it's a genuine full stop), no concrete fix can be mechanically derived
-// (internal/gitops.ComputeFix), the per-namespace pull request budget is exhausted, or the
+// (ComputeFix), the per-namespace pull request budget is exhausted, or the
 // cluster-wide OperatingPolicy rate limit is exhausted (checked in addition to and after the
 // per-namespace one).
 //
@@ -647,7 +655,7 @@ func (r *FindingReconciler) markEnrichPending(ctx context.Context, finding *cand
 func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *candorv1alpha1.Finding, policy *candorv1alpha1.SignalPolicy) error {
 	log := logf.FromContext(ctx)
 
-	if r.GitOps == nil || policy == nil || policy.Spec.GitOpsRepo == nil {
+	if r.GitOps == nil || r.ComputeFix == nil || policy == nil || policy.Spec.GitOpsRepo == nil {
 		return nil
 	}
 	if len(finding.Status.Hypotheses) == 0 || finding.Status.Hypotheses[0].RecommendedAction != candorv1alpha1.ActionProposePullRequest {
@@ -672,9 +680,14 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 		return nil
 	}
 
-	fix, ok, err := gitops.ComputeFix(ctx, r.Client, finding)
+	fix, ok, err := r.ComputeFix(ctx, r.Client, finding)
 	if err != nil {
 		return fmt.Errorf("computing fix for Finding %s/%s: %w", finding.Namespace, finding.Name, err)
+	}
+	if ok && !fix.Valid() {
+		logf.FromContext(ctx).Info("no fix: the fix is not a valid image tag bump",
+			"repository", fix.Repository, "currentTag", fix.CurrentTag, "newTag", fix.NewTag)
+		ok = false
 	}
 	if !ok {
 		metrics.PullRequestsTotal.WithLabelValues("no_mechanical_fix").Inc()

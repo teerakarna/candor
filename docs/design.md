@@ -338,10 +338,12 @@ budget explicitly, or it is not a solution.
    paths are best-effort: a failure is logged and counted (`candor_webhook_sends_total`), never
    returned as an error - a flaky notification endpoint must not make Finding reconciliation or
    the digest loop get stuck.
-9. `ProposePullRequest` action against the GitOps repo. **Done.** Fires only when a fix is
-   independently, mechanically verifiable - a Trivy `VulnerabilityReport` where every vulnerability
-   agrees on one `fixedVersion` (`internal/gitops.ComputeFix`) - regardless of what the LLM
-   recommends; no such fix, no PR. Branch/commit/PR creation is idempotent
+9. `ProposePullRequest` action against the GitOps repo. **Done, with no fix source since #216.**
+   Fires only when a fix is independently, mechanically verifiable from the raw signal
+   (`FindingReconciler.ComputeFix`), regardless of what the LLM recommends; no such fix, no PR. It
+   first used the `fixedVersion` every vulnerability in a Trivy `VulnerabilityReport` agreed on,
+   but that is a package version inside the image, not an image tag, so no fix source is wired
+   until one that names a fixed image exists (#223). Branch/commit/PR creation is idempotent
    (`internal/gitops.GitHubOpener`, treats GitHub's "already exists" as success, not an error).
    Shipped with all three brakes this rule requires in the same change: a per-namespace cap that
    degrades to `Notify` on exhaustion, a cluster-wide cap via the new cluster-scoped

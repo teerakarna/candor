@@ -58,7 +58,8 @@ func pullRequestScheme(t *testing.T) *runtime.Scheme {
 }
 
 // vulnReportWithFix builds a VulnerabilityReport unstructured object whose vulnerabilities all
-// agree on fixedVersion - internal/gitops.ComputeFix needs this to produce a Fix at all.
+// agree on fixedVersion - the case that used to produce a fix from Trivy (issue #216). fixFromReport
+// reads it.
 func vulnReportWithFix() *unstructured.Unstructured {
 	u := &unstructured.Unstructured{}
 	u.SetGroupVersionKind(trivy.GroupVersionKind)
@@ -70,6 +71,18 @@ func vulnReportWithFix() *unstructured.Unstructured {
 		map[string]any{"fixedVersion": "v1.2.0"},
 	}, "report", "vulnerabilities")
 	return u
+}
+
+// fixFromReport stands in for a source that names a fixed image (issue #223), so the tests can
+// reach the pull request path: it returns a fix when the Finding's report exists, and none when
+// it does not.
+func fixFromReport(ctx context.Context, c client.Client, finding *candorv1alpha1.Finding) (gitops.Fix, bool, error) {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(trivy.GroupVersionKind)
+	if err := c.Get(ctx, client.ObjectKey{Namespace: finding.Namespace, Name: finding.Spec.Source.RefName}, u); err != nil {
+		return gitops.Fix{}, false, client.IgnoreNotFound(err)
+	}
+	return gitops.Fix{Repository: "ghcr.io/foo/bar", CurrentTag: "v1.0.0", NewTag: "v1.2.0"}, true, nil
 }
 
 func gitOpsPolicy(maxPullRequests int32) *candorv1alpha1.SignalPolicy {
@@ -139,7 +152,7 @@ func TestFindingReconciler_ProposePullRequest_OpensPR(t *testing.T) {
 
 	opener := &fakeOpener{url: testPRURL}
 	recorder := record.NewFakeRecorder(10)
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: recorder}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: recorder}
 
 	ctx := context.Background()
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
@@ -179,7 +192,7 @@ func TestFindingReconciler_ProposePullRequest_NotRecommended_OpenerNeverCalled(t
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(10)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
 		t.Fatal(err)
@@ -200,7 +213,7 @@ func TestFindingReconciler_ProposePullRequest_NoMechanicalFix_OpenerNeverCalled(
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(10)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
 		t.Fatal(err)
@@ -228,7 +241,7 @@ func TestFindingReconciler_ProposePullRequest_BudgetExhausted_SkipsAndEmitsEvent
 
 	opener := &fakeOpener{url: testPRURL}
 	recorder := record.NewFakeRecorder(10)
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: recorder}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: recorder}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
 		t.Fatal(err)
@@ -261,7 +274,7 @@ func TestFindingReconciler_ProposePullRequest_NoMechanicalFix_DoesNotRetryOnResy
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(10)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
 
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: namespacedName(finding)}
@@ -289,7 +302,7 @@ func TestFindingReconciler_ProposePullRequest_ErrorOpeningRetriesOnNextReconcile
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{err: fmt.Errorf("simulated GitHub API outage")}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(10)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
 
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: namespacedName(finding)}
@@ -344,7 +357,7 @@ func TestFindingReconciler_ProposePullRequest_AuditMode_IsAGenuineFullStop(t *te
 
 	opener := &fakeOpener{url: testPRURL}
 	recorder := record.NewFakeRecorder(10)
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: recorder}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: recorder}
 
 	ctx := context.Background()
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
@@ -394,7 +407,7 @@ func TestFindingReconciler_ProposePullRequest_ActiveMode_ProceedsNormally(t *tes
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(10)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
 		t.Fatal(err)
@@ -418,7 +431,7 @@ func TestFindingReconciler_ProposePullRequest_NoOperatingPolicyAtAll_DeniesGloba
 
 	opener := &fakeOpener{url: testPRURL}
 	recorder := record.NewFakeRecorder(10)
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: recorder}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: recorder}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
 		t.Fatal(err)
@@ -473,7 +486,7 @@ func TestFindingReconciler_ProposePullRequest_GlobalBudgetBlocksEvenWithNamespac
 
 	opener := &fakeOpener{url: testPRURL}
 	recorder := record.NewFakeRecorder(10)
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: recorder}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: recorder}
 
 	ctx := context.Background()
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: namespacedName(finding1)}); err != nil {
@@ -535,7 +548,7 @@ func TestFindingReconciler_ProposePullRequest_MissingSecret_NeverConsumesBudget(
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(10)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
 
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: namespacedName(finding)}
@@ -566,5 +579,54 @@ func TestFindingReconciler_ProposePullRequest_MissingSecret_NeverConsumesBudget(
 	}
 	if gotGlobal.Status.PullRequestsOpened != 0 {
 		t.Errorf("global PullRequestsOpened = %d, want 0 across 3 retries of a persistent Secret error", gotGlobal.Status.PullRequestsOpened)
+	}
+}
+
+// Issue #216: a report whose vulnerabilities all agree on a fixed version used to become a pull
+// request setting that package version as the image tag. With no fix source wired, none is
+// opened, and the fingerprint is left unmarked so a source added later still looks at it.
+func TestFindingReconciler_ProposePullRequest_NoFixSource_NotAttempted(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding := findingRecommending("vr-1", candorv1alpha1.ActionProposePullRequest)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finding, gitOpsPolicy(1), gitHubTokenSecret(), vulnReportWithFix(), permissiveOperatingPolicy()).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+	opener := &fakeOpener{url: testPRURL}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, Recorder: record.NewFakeRecorder(10)}
+	ctx := context.Background()
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := opener.calls.Load(); got != 0 {
+		t.Fatalf("Opener calls = %d, want 0", got)
+	}
+	got := &candorv1alpha1.Finding{}
+	if err := c.Get(ctx, namespacedName(finding), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.ProposedPullRequestFingerprint != "" {
+		t.Errorf("ProposedPullRequestFingerprint = %q, want it unmarked", got.Status.ProposedPullRequestFingerprint)
+	}
+}
+
+// A fix from any source is checked before use (issue #209).
+func TestFindingReconciler_ProposePullRequest_InvalidFix_OpenerNeverCalled(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding := findingRecommending("vr-1", candorv1alpha1.ActionProposePullRequest)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finding, gitOpsPolicy(1), gitHubTokenSecret(), permissiveOperatingPolicy()).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+	opener := &fakeOpener{url: testPRURL}
+	invalid := func(context.Context, client.Client, *candorv1alpha1.Finding) (gitops.Fix, bool, error) {
+		return gitops.Fix{Repository: "ghcr.io/foo/bar", CurrentTag: "v1.0.0", NewTag: "1.2.3 fixes #12"}, true, nil
+	}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: invalid, Recorder: record.NewFakeRecorder(10)}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := opener.calls.Load(); got != 0 {
+		t.Fatalf("Opener calls = %d, want 0", got)
 	}
 }

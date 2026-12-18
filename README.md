@@ -207,10 +207,14 @@ Secret - no cluster-wide Secret access, ever.
 ### Proposing GitOps pull requests
 
 Candor's default write path is a pull request against your GitOps repo, never a direct cluster
-mutation. It only fires when a fix is independently, mechanically verifiable - today that means a
-Trivy `VulnerabilityReport` where every vulnerability agrees on one `fixedVersion` - regardless of
-what the LLM recommends. No such fix, no PR. The report's repository and tag, and the fixed
-version, must also be valid image reference parts, so a list such as `1.2.3, 2.0.0` gets no PR.
+mutation. It only fires when a fix is independently, mechanically verifiable from the raw signal,
+regardless of what the LLM recommends. No such fix, no PR. The repository, current tag and new tag
+must also be valid image reference parts, so a list such as `1.2.3, 2.0.0` gets no PR.
+
+**No source of a new tag exists yet, so no pull request is opened today.** A Trivy
+`VulnerabilityReport`'s `fixedVersion` is the version of a package inside the image, not an image
+tag, so it is not used (#216). A source that names a fixed image is tracked in #223. Until then a
+Finding recommending `ProposePullRequest` falls back to `Notify`.
 
 GitHub and GitLab (SaaS or self-hosted) are both supported - set `gitOpsRepo.provider` to pick one
 (defaults to `github`) and `gitOpsRepo.host` if it's a self-hosted GitLab or a GitHub Enterprise
