@@ -227,3 +227,21 @@ func TestIsBranchAlreadyExists(t *testing.T) {
 		t.Error("isBranchAlreadyExists() = true for a non-GitLab error, want false")
 	}
 }
+
+func TestGitLabOpener_Open_UnpatchableFile_CreatesNoBranch(t *testing.T) {
+	fake := &fakeGitLab{t: t}
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+
+	repo := testGitLabRepo()
+	repo.Host = srv.URL
+	repo.YAMLPath = "image.missing"
+	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
+
+	if _, err := (&GitLabOpener{}).Open(t.Context(), "test-token", repo, fix, testFindingForPR()); err == nil {
+		t.Fatal("expected an error for a path the file does not have")
+	}
+	if fake.gotBranchName != "" {
+		t.Errorf("created branch %q for a file that could not be patched", fake.gotBranchName)
+	}
+}
