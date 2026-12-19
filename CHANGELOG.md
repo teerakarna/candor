@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5](https://github.com/teerakarna/candor/compare/v0.3.4...v0.3.5) (2026-12-18)
+
+
+### Fixed
+
+* **gitops:** keep every document when patching a multi-document file ([#222](https://github.com/teerakarna/candor/issues/222)) ([0319b96](https://github.com/teerakarna/candor/commit/0319b96eca3e9ccb0e80129fca767ebe36e911ce)), closes [#220](https://github.com/teerakarna/candor/issues/220)
+* **gitops:** stop proposing a package's fixed version as the image tag ([#224](https://github.com/teerakarna/candor/issues/224)) ([7a07266](https://github.com/teerakarna/candor/commit/7a07266fecd535781662efae340aacbdde476d72)), closes [#216](https://github.com/teerakarna/candor/issues/216)
+* **gitops:** write a patched image tag as a string ([#219](https://github.com/teerakarna/candor/issues/219)) ([3a6d40e](https://github.com/teerakarna/candor/commit/3a6d40eebe38fdf054cec4c75b15d6590987b08d)), closes [#217](https://github.com/teerakarna/candor/issues/217)
+
 ## [0.3.4](https://github.com/teerakarna/candor/compare/v0.3.3...v0.3.4) (2026-12-13)
 
 
