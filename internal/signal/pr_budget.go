@@ -84,7 +84,7 @@ func CheckPullRequestBudget(ctx context.Context, c client.Client, policy *candor
 }
 
 // RefundPullRequestBudget gives back the unit CheckPullRequestBudget just took from policy, for an
-// attempt the cluster-wide budget then refused. Without it a namespace spends its own window on
+// attempt the cluster-wide budget then refused or could not record. Without it a namespace spends its own window on
 // pull requests that were never opened.
 func RefundPullRequestBudget(ctx context.Context, c client.Client, policy *candorv1alpha1.SignalPolicy) error {
 	if policy.Status.PullRequestsOpened == 0 {

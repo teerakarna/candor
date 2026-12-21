@@ -3,6 +3,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
 	"github.com/teerakarna/candor/internal/gitops"
@@ -841,5 +843,45 @@ func TestFindingReconciler_ProposePullRequest_GlobalBudgetRefusal_RefundsTheName
 	}
 	if opener.calls.Load() != 0 || got.Status.PullRequestsOpened != 0 {
 		t.Errorf("Opener calls = %d, PullRequestsOpened = %d, want 0 and 0", opener.calls.Load(), got.Status.PullRequestsOpened)
+	}
+}
+
+// A cluster-wide budget that could not be written refuses the attempt as well, and the retry must
+// still find the namespace's budget there.
+func TestFindingReconciler_ProposePullRequest_GlobalBudgetError_RefundsTheNamespace(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding, policy := webhookFinding(testPolicyName), webhookPolicy(testPolicyName, "gitops")
+	failed := false
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finding, policy, gitHubTokenSecret(), permissiveOperatingPolicy()).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*candorv1alpha1.OperatingPolicy); ok && !failed {
+					failed = true
+					return errors.New("status write failed")
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+	opener := &fakeOpener{url: testPRURL}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
+	req := ctrl.Request{NamespacedName: namespacedName(finding)}
+	if _, err := r.Reconcile(t.Context(), req); err == nil {
+		t.Fatal("first Reconcile() returned no error, want the failed write so that it is retried")
+	}
+	got := &candorv1alpha1.SignalPolicy{}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(policy), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.PullRequestsOpened != 0 {
+		t.Errorf("PullRequestsOpened = %d after the failed write, want 0", got.Status.PullRequestsOpened)
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if opener.calls.Load() != 1 {
+		t.Errorf("Opener calls = %d after the retry, want 1", opener.calls.Load())
 	}
 }

@@ -93,18 +93,22 @@ var (
 // refused with ErrOtherRepository. The repositories are compared as written, so "nginx" and
 // "docker.io/library/nginx" do not match.
 func ComputeFix(_ context.Context, _ client.Client, finding *candorv1alpha1.Finding, repo *candorv1alpha1.GitOpsRepo) (Fix, bool, error) {
-	if finding.Spec.FixedImage == "" || repo == nil || repo.ImageRepository == "" {
+	if repo == nil || repo.ImageRepository == "" {
 		return Fix{}, false, nil
 	}
 	// signal.Ingest writes the spec before the fingerprint in the status. Between the two, the
 	// fixed image here is newer than the fingerprint a pull request would be recorded against, and
-	// a second one would open once the fingerprint catches up.
+	// a second one would open once the fingerprint catches up. A fixed image the sender just dropped
+	// is checked too: "no fix" would be recorded against the fingerprint that still names it.
 	src := finding.Spec.Source
 	if finding.Status.Fingerprint != signal.Fingerprint(signal.Signal{
 		Provider: src.Provider, Namespace: finding.Namespace, Kind: src.Kind, Name: src.Name,
 		Severity: finding.Spec.Severity, Summary: finding.Spec.Summary, FixedImage: finding.Spec.FixedImage,
 	}) {
 		return Fix{}, false, ErrStaleFinding
+	}
+	if finding.Spec.FixedImage == "" {
+		return Fix{}, false, nil
 	}
 	repository, tag, ok := ParseImage(finding.Spec.FixedImage)
 	if !ok {

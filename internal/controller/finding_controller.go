@@ -791,7 +791,8 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 		// allowance"). Both must allow before a pull request opens.
 		globalAllowed, err := signal.CheckGlobalPullRequestBudget(ctx, r.Client, operatingPolicy)
 		if err != nil {
-			return false, fmt.Errorf("checking global pull request budget: %w", err)
+			return false, errors.Join(fmt.Errorf("checking global pull request budget: %w", err),
+				signal.RefundPullRequestBudget(ctx, r.Client, policy))
 		}
 		if !globalAllowed {
 			metrics.PullRequestsTotal.WithLabelValues("global_budget_exhausted").Inc()

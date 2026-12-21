@@ -294,6 +294,7 @@ func TestComputeFix(t *testing.T) {
 		"no imageRepository set":   {testRepository + ":" + testNewTag, "", false, false, nil},
 		"not an image reference":   {testRepository, testRepository, false, false, nil},
 		"fingerprint not yet kept": {testRepository + ":" + testNewTag, testRepository, true, false, ErrStaleFinding},
+		"fixed image just dropped": {"", testRepository, true, false, ErrStaleFinding},
 	} {
 		t.Run(name, func(t *testing.T) {
 			finding := testFindingForPR()
