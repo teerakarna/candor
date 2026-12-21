@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6](https://github.com/teerakarna/candor/compare/v0.3.5...v0.3.6) (2026-12-21)
+
+
+### Fixed
+
+* **gitops:** continue failed pull requests, share duplicates and keep the file's formatting ([#233](https://github.com/teerakarna/candor/issues/233)) ([86de0d6](https://github.com/teerakarna/candor/commit/86de0d6c382fc2483fbbd73a6a60391b2daa8402))
+
 ## [0.3.5](https://github.com/teerakarna/candor/compare/v0.3.4...v0.3.5) (2026-12-18)
 
 
