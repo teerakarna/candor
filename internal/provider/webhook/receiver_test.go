@@ -182,6 +182,7 @@ func TestReceiver_InvalidPayload_BadRequest(t *testing.T) {
 		{"missing kind", `{"severity":"HIGH","name":"api","id":"x"}`},
 		{"missing name", `{"severity":"HIGH","kind":"Deployment","id":"x"}`},
 		{"missing id", `{"severity":"HIGH","kind":"Deployment","name":"api"}`},
+		{"fixedImage without a tag", `{"severity":"HIGH","kind":"Deployment","name":"api","id":"x","fixedImage":"ghcr.io/foo/api"}`},
 		{"not json", `not json at all`},
 	}
 	for _, tt := range tests {
@@ -489,5 +490,23 @@ func TestReceiver_SlowOutboundWebhook_DoesNotBlockResponse(t *testing.T) {
 	case <-notifyReached:
 	case <-time.After(2 * time.Second):
 		t.Error("outbound notification endpoint was never reached - the async send may not have fired at all")
+	}
+}
+
+func TestReceiver_FixedImage_ReachesFinding(t *testing.T) {
+	r := newTestReceiver(t, withWebhookReceiver(), testSecret())
+	body := []byte(`{"severity":"HIGH","kind":"Deployment","name":"api","id":"x","fixedImage":"ghcr.io/foo/api:1.4.2"}`)
+	if rec := doRequest(t, r, testPolicyName, body, sign([]byte(testHMACKey), body)); rec.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want %d, body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+	}
+	findings := &candorv1alpha1.FindingList{}
+	if err := r.List(t.Context(), findings); err != nil {
+		t.Fatal(err)
+	}
+	if len(findings.Items) != 1 || findings.Items[0].Spec.FixedImage != "ghcr.io/foo/api:1.4.2" {
+		t.Fatalf("findings = %+v, want one with the fixed image", findings.Items)
+	}
+	if got := PolicyName(findings.Items[0].Spec.Source); got != testPolicyName {
+		t.Errorf("PolicyName() = %q, want %q", got, testPolicyName)
 	}
 }

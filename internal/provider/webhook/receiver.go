@@ -53,6 +53,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
+	"github.com/teerakarna/candor/internal/gitops"
 	"github.com/teerakarna/candor/internal/metrics"
 	"github.com/teerakarna/candor/internal/signal"
 )
@@ -78,6 +79,18 @@ const ProviderName = "webhook"
 // provider already scopes by policy (RestrictToPolicy).
 const refKindPrefix = "WebhookEvent"
 
+// PolicyName returns the name of the SignalPolicy whose secret authenticated the delivery source
+// came from, or "" if source is not a webhook delivery's. A Finding's pull request must use that
+// policy's GitOpsRepo and no other: a sender trusted by one policy is not trusted with another's
+// repository and token.
+func PolicyName(source candorv1alpha1.FindingSource) string {
+	name, ok := strings.CutPrefix(source.RefKind, refKindPrefix+"/")
+	if source.Provider != ProviderName || !ok {
+		return ""
+	}
+	return name
+}
+
 const signatureHeader = "X-Candor-Signature"
 
 // maxBodyBytes bounds a single request body - generous for a JSON envelope, bounds a naive flood
@@ -100,6 +113,10 @@ type Payload struct {
 	// (docs/design.md pillar 6, SECURITY.md), never as instructions, same stance as every other
 	// provider's signal content.
 	Summary string `json:"summary"`
+	// FixedImage is optional: the tagged image reference, e.g. "ghcr.io/foo/api:1.4.2", that the
+	// sender knows fixes this signal, such as the image a pipeline rebuilt. ProposePullRequest
+	// proposes it as the new tag (issue #223).
+	FixedImage string `json:"fixedImage,omitempty"`
 	// ID is the sender's own stable identifier for this event (e.g. a SonarQube issue key, a
 	// Falco rule+resource combination). Required - becomes Signal.RefName, and is what makes
 	// repeated deliveries about the same underlying issue update one Finding rather than create a
@@ -346,14 +363,15 @@ func (r *Receiver) handle(w http.ResponseWriter, req *http.Request) {
 	}
 
 	sig := signal.Signal{
-		Provider:  ProviderName,
-		Severity:  payload.Severity,
-		Namespace: namespace,
-		Kind:      payload.Kind,
-		Name:      payload.Name,
-		Summary:   payload.Summary,
-		RefKind:   refKindPrefix + "/" + policyName,
-		RefName:   payload.ID,
+		Provider:   ProviderName,
+		Severity:   payload.Severity,
+		Namespace:  namespace,
+		Kind:       payload.Kind,
+		Name:       payload.Name,
+		Summary:    payload.Summary,
+		FixedImage: payload.FixedImage,
+		RefKind:    refKindPrefix + "/" + policyName,
+		RefName:    payload.ID,
 		// Scopes acceptance/routing to exactly the policy that authenticated this request - see
 		// Signal.RestrictToPolicy's doc comment for why the namespace-wide default would otherwise
 		// let a signal authenticated against one policy's secret be accepted (or routed) by a
@@ -430,6 +448,11 @@ func validatePayload(p Payload) error {
 	}
 	if p.ID == "" {
 		return errors.New("id is required")
+	}
+	if p.FixedImage != "" {
+		if _, _, ok := gitops.ParseImage(p.FixedImage); !ok {
+			return errors.New("fixedImage must be a tagged image reference such as ghcr.io/foo/api:1.4.2")
+		}
 	}
 	return nil
 }

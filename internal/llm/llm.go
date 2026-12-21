@@ -26,6 +26,8 @@ type Request struct {
 	Summary  string
 	Kind     string
 	Name     string
+	// FixedImage is the image the signal's sender says fixes it, or empty. Untrusted, like Summary.
+	FixedImage string
 }
 
 // MaxHypotheses is how many hypotheses a Finding keeps. Backend schemas and prompts both use it.

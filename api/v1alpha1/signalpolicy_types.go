@@ -144,6 +144,13 @@ type GitOpsRepo struct {
 	// +required
 	YAMLPath string `json:"yamlPath"`
 
+	// imageRepository is the image repository whose tag sits at YAMLPath, e.g. "ghcr.io/foo/api".
+	// ProposePullRequest only proposes a fixed image from this repository, so a signal naming
+	// another image's tag cannot land in this file. Unset means no pull request is proposed.
+	// +kubebuilder:validation:MaxLength=255
+	// +optional
+	ImageRepository string `json:"imageRepository,omitempty"`
+
 	// secretRef names a Secret in this SignalPolicy's namespace holding a token with contents and
 	// pull/merge-request write access to Repo, under the key "token" - a GitHub personal access
 	// token or GitLab personal/project access token, matching Provider.

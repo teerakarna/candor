@@ -3,6 +3,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -15,11 +16,13 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
 	"github.com/teerakarna/candor/internal/gitops"
 	"github.com/teerakarna/candor/internal/llm"
 	"github.com/teerakarna/candor/internal/provider/trivy"
+	"github.com/teerakarna/candor/internal/provider/webhook"
 	"github.com/teerakarna/candor/internal/signal"
 )
 
@@ -36,6 +39,8 @@ type fakeOpener struct {
 	calls atomic.Int32
 	url   string
 	err   error
+	repo  *candorv1alpha1.GitOpsRepo
+	fix   gitops.Fix
 }
 
 func (f *fakeOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix gitops.Fix, finding *candorv1alpha1.Finding, spend gitops.Spend) (string, bool, error) {
@@ -43,6 +48,7 @@ func (f *fakeOpener) Open(ctx context.Context, token string, repo *candorv1alpha
 		return "", false, cmp.Or(err, gitops.ErrNotAllowed)
 	}
 	f.calls.Add(1)
+	f.repo, f.fix = repo, fix
 	return f.url, true, f.err
 }
 
@@ -70,24 +76,29 @@ func vulnReportWithFix() *unstructured.Unstructured {
 	u.SetGroupVersionKind(trivy.GroupVersionKind)
 	u.SetName("vr-1")
 	u.SetNamespace(corev1.NamespaceDefault)
-	_ = unstructured.SetNestedField(u.Object, "ghcr.io/foo/bar", "report", "artifact", "repository")
+	_ = unstructured.SetNestedField(u.Object, testImageRepository, "report", "artifact", "repository")
 	_ = unstructured.SetNestedField(u.Object, "v1.0.0", "report", "artifact", "tag")
 	_ = unstructured.SetNestedSlice(u.Object, []any{
-		map[string]any{"fixedVersion": "v1.2.0"},
+		map[string]any{"fixedVersion": testFixedTag},
 	}, "report", "vulnerabilities")
 	return u
 }
 
+const (
+	testImageRepository = "ghcr.io/foo/bar"
+	testFixedTag        = "v1.2.0"
+)
+
 // fixFromReport stands in for a source that names a fixed image (issue #223), so the tests can
 // reach the pull request path: it returns a fix when the Finding's report exists, and none when
 // it does not.
-func fixFromReport(ctx context.Context, c client.Client, finding *candorv1alpha1.Finding) (gitops.Fix, bool, error) {
+func fixFromReport(ctx context.Context, c client.Client, finding *candorv1alpha1.Finding, _ *candorv1alpha1.GitOpsRepo) (gitops.Fix, bool, error) {
 	u := &unstructured.Unstructured{}
 	u.SetGroupVersionKind(trivy.GroupVersionKind)
 	if err := c.Get(ctx, client.ObjectKey{Namespace: finding.Namespace, Name: finding.Spec.Source.RefName}, u); err != nil {
 		return gitops.Fix{}, false, client.IgnoreNotFound(err)
 	}
-	return gitops.Fix{Repository: "ghcr.io/foo/bar", CurrentTag: "v1.0.0", NewTag: "v1.2.0"}, true, nil
+	return gitops.Fix{Repository: testImageRepository, CurrentTag: "v1.0.0", NewTag: testFixedTag}, true, nil
 }
 
 func gitOpsPolicy(maxPullRequests int32) *candorv1alpha1.SignalPolicy {
@@ -97,7 +108,8 @@ func gitOpsPolicy(maxPullRequests int32) *candorv1alpha1.SignalPolicy {
 			Providers: []string{testProvider},
 			GitOpsRepo: &candorv1alpha1.GitOpsRepo{
 				Owner: "acme", Repo: "gitops", Path: "values.yaml", YAMLPath: "image.tag",
-				SecretRef: corev1.LocalObjectReference{Name: testSecretName},
+				ImageRepository: testImageRepository,
+				SecretRef:       corev1.LocalObjectReference{Name: testSecretName},
 			},
 			PullRequestBudget: &candorv1alpha1.PullRequestBudget{MaxPullRequests: maxPullRequests, WindowSeconds: 86400},
 		},
@@ -525,14 +537,13 @@ func TestFindingReconciler_ProposePullRequest_GlobalBudgetBlocksEvenWithNamespac
 		t.Fatal("expected a GlobalPullRequestBudgetExhausted event, got none")
 	}
 
-	// The second namespace's own budget shows the attempt was counted locally too, even though
-	// the pull request never actually opened - its own budget was never the constraint.
+	// No pull request opened, so the second namespace gets its own budget back.
 	gotPolicy2 := &candorv1alpha1.SignalPolicy{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: secondNamespace, Name: testPolicyName}, gotPolicy2); err != nil {
 		t.Fatal(err)
 	}
-	if gotPolicy2.Status.PullRequestsOpened != 1 {
-		t.Errorf("second namespace's PullRequestsOpened = %d, want 1", gotPolicy2.Status.PullRequestsOpened)
+	if gotPolicy2.Status.PullRequestsOpened != 0 {
+		t.Errorf("second namespace's PullRequestsOpened = %d, want 0", gotPolicy2.Status.PullRequestsOpened)
 	}
 }
 
@@ -624,8 +635,8 @@ func TestFindingReconciler_ProposePullRequest_InvalidFix_OpenerNeverCalled(t *te
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	invalid := func(context.Context, client.Client, *candorv1alpha1.Finding) (gitops.Fix, bool, error) {
-		return gitops.Fix{Repository: "ghcr.io/foo/bar", CurrentTag: "v1.0.0", NewTag: "1.2.3 fixes #12"}, true, nil
+	invalid := func(context.Context, client.Client, *candorv1alpha1.Finding, *candorv1alpha1.GitOpsRepo) (gitops.Fix, bool, error) {
+		return gitops.Fix{Repository: testImageRepository, CurrentTag: "v1.0.0", NewTag: "1.2.3 fixes #12"}, true, nil
 	}
 	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: invalid, Recorder: record.NewFakeRecorder(10)}
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
@@ -636,15 +647,86 @@ func TestFindingReconciler_ProposePullRequest_InvalidFix_OpenerNeverCalled(t *te
 	}
 }
 
+// webhookFinding is a Finding the named policy's webhook endpoint produced, already enriched.
+func webhookFinding(policyName string) *candorv1alpha1.Finding {
+	finding := findingRecommending("issue-1", candorv1alpha1.ActionProposePullRequest)
+	finding.Spec.Source.Provider = webhook.ProviderName
+	finding.Spec.Source.RefKind = "WebhookEvent/" + policyName
+	finding.Spec.FixedImage = testImageRepository + ":" + testFixedTag
+	fp := signal.Fingerprint(signal.Signal{
+		Provider: webhook.ProviderName, Namespace: finding.Namespace, Kind: testKind, Name: testResourceName,
+		Severity: finding.Spec.Severity, Summary: finding.Spec.Summary, FixedImage: finding.Spec.FixedImage,
+	})
+	finding.Status.Fingerprint, finding.Status.EnrichedFingerprint = fp, fp
+	return finding
+}
+
+func webhookPolicy(name, repo string) *candorv1alpha1.SignalPolicy {
+	policy := gitOpsPolicy(1)
+	policy.Name = name
+	policy.Spec.Providers = []string{webhook.ProviderName}
+	policy.Spec.WebhookReceiver = &candorv1alpha1.WebhookReceiver{SecretRef: corev1.LocalObjectReference{Name: testSecretName}}
+	policy.Spec.GitOpsRepo.Repo = repo
+	return policy
+}
+
+// A sender holding one policy's secret must not reach another policy's repository, whichever
+// policy the namespace lists first.
+func TestFindingReconciler_ProposePullRequest_WebhookFinding_UsesAuthenticatingPolicy(t *testing.T) {
+	noRepo := webhookPolicy("b-policy", "")
+	noRepo.Spec.GitOpsRepo = nil
+	noReceiver := webhookPolicy("b-policy", "b-repo")
+	noReceiver.Spec.WebhookReceiver = nil
+
+	for name, tt := range map[string]struct {
+		second   *candorv1alpha1.SignalPolicy
+		wantRepo string
+	}{
+		"its own repository":            {webhookPolicy("b-policy", "b-repo"), "b-repo"},
+		"it has no repository":          {noRepo, ""},
+		"it no longer accepts webhooks": {noReceiver, ""},
+		"it is gone":                    {nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := pullRequestScheme(t)
+			finding := webhookFinding("b-policy")
+			objs := []client.Object{finding, webhookPolicy("a-policy", "a-repo"), gitHubTokenSecret(), permissiveOperatingPolicy()}
+			if tt.second != nil {
+				objs = append(objs, tt.second)
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+				WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+			opener := &fakeOpener{url: testPRURL}
+			r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
+			if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantRepo == "" {
+				if got := opener.calls.Load(); got != 0 {
+					t.Fatalf("Opener calls = %d, want 0 (repo %q)", got, opener.repo.Repo)
+				}
+				return
+			}
+			if opener.repo == nil || opener.repo.Repo != tt.wantRepo {
+				t.Fatalf("opened against %+v, want repo %q", opener.repo, tt.wantRepo)
+			}
+			if opener.fix.NewTag != testFixedTag {
+				t.Errorf("NewTag = %q, want v1.2.0", opener.fix.NewTag)
+			}
+		})
+	}
+}
+
 func TestFindingReconciler_ProposePullRequest_NothingToPropose_IsNotRetried(t *testing.T) {
 	scheme := pullRequestScheme(t)
-	finding := findingRecommending("vr-1", candorv1alpha1.ActionProposePullRequest)
+	finding := webhookFinding(testPolicyName)
 	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(finding, gitOpsPolicy(5), gitHubTokenSecret(), vulnReportWithFix(), permissiveOperatingPolicy()).
+		WithObjects(finding, webhookPolicy(testPolicyName, "gitops"), gitHubTokenSecret(), permissiveOperatingPolicy()).
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{err: fmt.Errorf("already there: %w", gitops.ErrNothingToPropose)}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
 	for range 2 {
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
 			t.Fatal(err)
@@ -682,25 +764,124 @@ func TestFindingReconciler_ProposePullRequest_Unpatchable_WarnsAndStaysOpen(t *t
 	}
 }
 
-func TestFindingReconciler_ProposePullRequest_Resolved_OpenerNeverCalled(t *testing.T) {
+func TestFindingReconciler_ProposePullRequest_HeldBack_LeavesFingerprintUnmarked(t *testing.T) {
+	for name, change := range map[string]func(*candorv1alpha1.Finding, *candorv1alpha1.SignalPolicy){
+		"resolved": func(f *candorv1alpha1.Finding, _ *candorv1alpha1.SignalPolicy) {
+			f.Status.VerificationOutcome = signal.VerificationResolved
+		},
+		"policy names another image": func(_ *candorv1alpha1.Finding, p *candorv1alpha1.SignalPolicy) {
+			p.Spec.GitOpsRepo.ImageRepository = "ghcr.io/foo/typo"
+		},
+		"spec newer than fingerprint": func(f *candorv1alpha1.Finding, _ *candorv1alpha1.SignalPolicy) {
+			f.Spec.FixedImage = testImageRepository + ":v1.3.0"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := pullRequestScheme(t)
+			finding, policy := webhookFinding(testPolicyName), webhookPolicy(testPolicyName, "gitops")
+			change(finding, policy)
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(finding, policy, gitHubTokenSecret(), permissiveOperatingPolicy()).
+				WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+			opener := &fakeOpener{url: testPRURL}
+			r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
+			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)})
+			if err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("Reconcile() = %+v, %v, want it to wait for an event", res, err)
+			}
+			got := &candorv1alpha1.Finding{}
+			if err := c.Get(t.Context(), namespacedName(finding), got); err != nil {
+				t.Fatal(err)
+			}
+			if opener.calls.Load() != 0 || got.Status.ProposedPullRequestFingerprint != "" {
+				t.Errorf("Opener calls = %d, marked %q, want no call and no mark", opener.calls.Load(), got.Status.ProposedPullRequestFingerprint)
+			}
+		})
+	}
+}
+
+// A corrected policy brings back exactly the Findings whose pull request is still open to attempt.
+func TestFindingReconciler_FindingsForPolicy(t *testing.T) {
+	waiting := webhookFinding(testPolicyName)
+	waiting.Name = "waiting"
+	done := webhookFinding(testPolicyName)
+	done.Name = "done"
+	done.Status.ProposedPullRequestFingerprint = done.Status.Fingerprint
+	notify := webhookFinding(testPolicyName)
+	notify.Name = "notify"
+	notify.Status.Hypotheses[0].RecommendedAction = candorv1alpha1.ActionNotify
+	elsewhere := webhookFinding(testPolicyName)
+	elsewhere.Name, elsewhere.Namespace = "elsewhere", "another-namespace"
+
+	c := fake.NewClientBuilder().WithScheme(pullRequestScheme(t)).WithObjects(waiting, done, notify, elsewhere).Build()
+	got := (&FindingReconciler{Client: c}).findingsForPolicy(t.Context(), webhookPolicy(testPolicyName, "gitops"))
+	if len(got) != 1 || got[0].NamespacedName != namespacedName(waiting) {
+		t.Errorf("requests = %v, want only %v", got, namespacedName(waiting))
+	}
+}
+
+// Attempts the cluster-wide budget refuses must not use up the namespace's own.
+func TestFindingReconciler_ProposePullRequest_GlobalBudgetRefusal_RefundsTheNamespace(t *testing.T) {
 	scheme := pullRequestScheme(t)
-	finding := findingRecommending("vr-1", candorv1alpha1.ActionProposePullRequest)
-	finding.Status.VerificationOutcome = signal.VerificationResolved
-	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(finding, gitOpsPolicy(5), gitHubTokenSecret(), vulnReportWithFix(), permissiveOperatingPolicy()).
+	finding, policy := webhookFinding(testPolicyName), webhookPolicy(testPolicyName, "gitops")
+	global := permissiveOperatingPolicy()
+	global.Spec.PullRequestRateLimit.MaxPullRequests = 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(finding, policy, gitHubTokenSecret(), global).
 		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
 
 	opener := &fakeOpener{url: testPRURL}
-	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
-	res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)})
-	if err != nil || res.RequeueAfter != 0 {
-		t.Fatalf("Reconcile() = %+v, %v, want nothing more to do", res, err)
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
+	for range 3 {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	got := &candorv1alpha1.Finding{}
-	if err := c.Get(t.Context(), namespacedName(finding), got); err != nil {
+	got := &candorv1alpha1.SignalPolicy{}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(policy), got); err != nil {
 		t.Fatal(err)
 	}
-	if opener.calls.Load() != 0 || got.Status.ProposedPullRequestFingerprint != "" {
-		t.Errorf("Opener calls = %d, marked %q, want neither", opener.calls.Load(), got.Status.ProposedPullRequestFingerprint)
+	if opener.calls.Load() != 0 || got.Status.PullRequestsOpened != 0 {
+		t.Errorf("Opener calls = %d, PullRequestsOpened = %d, want 0 and 0", opener.calls.Load(), got.Status.PullRequestsOpened)
+	}
+}
+
+// A cluster-wide budget that could not be written refuses the attempt as well, and the retry must
+// still find the namespace's budget there.
+func TestFindingReconciler_ProposePullRequest_GlobalBudgetError_RefundsTheNamespace(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding, policy := webhookFinding(testPolicyName), webhookPolicy(testPolicyName, "gitops")
+	failed := false
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finding, policy, gitHubTokenSecret(), permissiveOperatingPolicy()).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*candorv1alpha1.OperatingPolicy); ok && !failed {
+					failed = true
+					return errors.New("status write failed")
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+	opener := &fakeOpener{url: testPRURL}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
+	req := ctrl.Request{NamespacedName: namespacedName(finding)}
+	if _, err := r.Reconcile(t.Context(), req); err == nil {
+		t.Fatal("first Reconcile() returned no error, want the failed write so that it is retried")
+	}
+	got := &candorv1alpha1.SignalPolicy{}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(policy), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.PullRequestsOpened != 0 {
+		t.Errorf("PullRequestsOpened = %d after the failed write, want 0", got.Status.PullRequestsOpened)
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if opener.calls.Load() != 1 {
+		t.Errorf("Opener calls = %d after the retry, want 1", opener.calls.Load())
 	}
 }
