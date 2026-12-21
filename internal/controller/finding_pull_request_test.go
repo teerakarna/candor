@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/teerakarna/candor/internal/gitops"
 	"github.com/teerakarna/candor/internal/llm"
 	"github.com/teerakarna/candor/internal/provider/trivy"
+	"github.com/teerakarna/candor/internal/signal"
 )
 
 const (
@@ -36,9 +38,12 @@ type fakeOpener struct {
 	err   error
 }
 
-func (f *fakeOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix gitops.Fix, finding *candorv1alpha1.Finding) (string, error) {
+func (f *fakeOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix gitops.Fix, finding *candorv1alpha1.Finding, spend gitops.Spend) (string, bool, error) {
+	if allowed, err := spend(ctx); err != nil || !allowed {
+		return "", false, cmp.Or(err, gitops.ErrNotAllowed)
+	}
 	f.calls.Add(1)
-	return f.url, f.err
+	return f.url, true, f.err
 }
 
 func pullRequestScheme(t *testing.T) *runtime.Scheme {
@@ -628,5 +633,74 @@ func TestFindingReconciler_ProposePullRequest_InvalidFix_OpenerNeverCalled(t *te
 	}
 	if got := opener.calls.Load(); got != 0 {
 		t.Fatalf("Opener calls = %d, want 0", got)
+	}
+}
+
+func TestFindingReconciler_ProposePullRequest_NothingToPropose_IsNotRetried(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding := findingRecommending("vr-1", candorv1alpha1.ActionProposePullRequest)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finding, gitOpsPolicy(5), gitHubTokenSecret(), vulnReportWithFix(), permissiveOperatingPolicy()).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+	opener := &fakeOpener{err: fmt.Errorf("already there: %w", gitops.ErrNothingToPropose)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
+	for range 2 {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := opener.calls.Load(); got != 1 {
+		t.Fatalf("Opener calls = %d, want 1", got)
+	}
+}
+
+// Correcting the policy or the file must bring the pull request back, so nothing is marked.
+func TestFindingReconciler_ProposePullRequest_Unpatchable_WarnsAndStaysOpen(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding := findingRecommending("vr-1", candorv1alpha1.ActionProposePullRequest)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finding, gitOpsPolicy(5), gitHubTokenSecret(), vulnReportWithFix(), permissiveOperatingPolicy()).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+	recorder := record.NewFakeRecorder(10)
+	opener := &fakeOpener{err: fmt.Errorf("%w: no such path", gitops.ErrUnpatchable)}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: recorder}
+	res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)})
+	if err != nil || res.RequeueAfter != unpatchableRetryInterval {
+		t.Fatalf("Reconcile() = %+v, %v, want a later look and no error", res, err)
+	}
+	got := &candorv1alpha1.Finding{}
+	if err := c.Get(t.Context(), namespacedName(finding), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.ProposedPullRequestFingerprint != "" {
+		t.Error("the fingerprint was marked")
+	}
+	if len(recorder.Events) != 1 {
+		t.Errorf("events = %d, want 1", len(recorder.Events))
+	}
+}
+
+func TestFindingReconciler_ProposePullRequest_Resolved_OpenerNeverCalled(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding := findingRecommending("vr-1", candorv1alpha1.ActionProposePullRequest)
+	finding.Status.VerificationOutcome = signal.VerificationResolved
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(finding, gitOpsPolicy(5), gitHubTokenSecret(), vulnReportWithFix(), permissiveOperatingPolicy()).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+	opener := &fakeOpener{url: testPRURL}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: fixFromReport, Recorder: record.NewFakeRecorder(10)}
+	res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)})
+	if err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("Reconcile() = %+v, %v, want nothing more to do", res, err)
+	}
+	got := &candorv1alpha1.Finding{}
+	if err := c.Get(t.Context(), namespacedName(finding), got); err != nil {
+		t.Fatal(err)
+	}
+	if opener.calls.Load() != 0 || got.Status.ProposedPullRequestFingerprint != "" {
+		t.Errorf("Opener calls = %d, marked %q, want neither", opener.calls.Load(), got.Status.ProposedPullRequestFingerprint)
 	}
 }

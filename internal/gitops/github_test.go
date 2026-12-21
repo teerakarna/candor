@@ -1,6 +1,8 @@
 package gitops
 
 import (
+	"cmp"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,8 +11,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/google/go-github/v76/github"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
 )
@@ -37,16 +37,36 @@ type fakeGitHub struct {
 	gotPRHead      string
 	gotPRBase      string
 
-	// refAlreadyExists makes CreateRef respond the way the real API does when the branch is
-	// already there (a retry after an earlier attempt got partway through) - 422 with exactly
-	// this message, not a dedicated error type.
-	refAlreadyExists bool
+	// branchYAML is the file on the fix branch, or "" while there is no such branch. Like the real
+	// API, an update has to name the SHA of the file it replaces.
+	branchYAML string
+	// pulls is the JSON list of existing pull requests, "[]" if empty.
+	pulls string
+	// failPR makes creating the pull request fail.
+	failPR bool
 }
+
+func fileSHA(content string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(content)))[:12] }
 
 func (f *fakeGitHub) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/git/ref/heads/candor/") && f.branchYAML == "":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `{"message":"Not Found"}`)
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/repos/acme/gitops"):
+			_, _ = fmt.Fprint(w, `{"owner":{"login":"acme-renamed"}}`)
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+			// The real filter matches nothing under an owner's old name.
+			if !strings.HasPrefix(r.URL.Query().Get("head"), "acme-renamed:candor/") {
+				_, _ = fmt.Fprint(w, "[]")
+				return
+			}
+			_, _ = fmt.Fprint(w, cmp.Or(f.pulls, "[]"))
+
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/git/ref/heads/"):
 			_, _ = fmt.Fprintf(w, `{"ref":"refs/heads/main","object":{"sha":%q,"type":"commit"}}`, f.baseSHA)
 
@@ -54,27 +74,38 @@ func (f *fakeGitHub) handler() http.HandlerFunc {
 			var body struct{ Ref, SHA string }
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.gotBranchRef = body.Ref
-			if f.refAlreadyExists {
-				w.WriteHeader(http.StatusUnprocessableEntity)
-				_, _ = fmt.Fprint(w, `{"message":"Reference already exists"}`)
-				return
-			}
+			f.branchYAML = originalYAML
 			_, _ = fmt.Fprintf(w, `{"ref":%q,"object":{"sha":%q,"type":"commit"}}`, body.Ref, body.SHA)
 
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/contents/"):
-			content := base64.StdEncoding.EncodeToString([]byte(originalYAML))
-			_, _ = fmt.Fprintf(w, `{"type":"file","encoding":"base64","content":%q,"sha":"base-file-sha","path":"values.yaml"}`, content)
+			yaml := originalYAML
+			if strings.HasPrefix(r.URL.Query().Get("ref"), "candor/") {
+				yaml = f.branchYAML
+			}
+			content := base64.StdEncoding.EncodeToString([]byte(yaml))
+			_, _ = fmt.Fprintf(w, `{"type":"file","encoding":"base64","content":%q,"sha":%q,"path":"values.yaml"}`, content, fileSHA(yaml))
 
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/contents/"):
 			var body struct {
 				Content []byte `json:"content"`
 				Branch  string `json:"branch"`
+				SHA     string `json:"sha"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.SHA != fileSHA(f.branchYAML) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = fmt.Fprint(w, `{"message":"values.yaml does not match"}`)
+				return
+			}
+			f.branchYAML = string(body.Content)
 			f.gotUpdatedYAML = string(body.Content)
 			_, _ = fmt.Fprint(w, `{"content":{"sha":"new-file-sha"},"commit":{"sha":"new-commit-sha"}}`)
 
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			if f.failPR {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			var body struct{ Head, Base string }
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.gotPRHead, f.gotPRBase = body.Head, body.Base
@@ -115,7 +146,7 @@ func TestGitHubOpener_Open_OpensExpectedPullRequest(t *testing.T) {
 	opener := &GitHubOpener{BaseURL: srv.URL + "/"}
 	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
 
-	url, err := opener.Open(t.Context(), "test-token", testRepo(), fix, testFindingForPR())
+	url, _, err := opener.Open(t.Context(), "test-token", testRepo(), fix, testFindingForPR(), allow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,8 +154,8 @@ func TestGitHubOpener_Open_OpensExpectedPullRequest(t *testing.T) {
 	if url != testPRURL {
 		t.Errorf("Open() url = %q, want the created PR's html_url", url)
 	}
-	if want := "refs/heads/candor/trivy-abc123-0123456789ab"; fake.gotBranchRef != want {
-		t.Errorf("branch ref created = %q, want %q (fingerprint-suffixed, so a later fix doesn't collide)", fake.gotBranchRef, want)
+	if want := "refs/heads/" + branchName(testRepo(), fix); fake.gotBranchRef != want {
+		t.Errorf("branch ref created = %q, want %q", fake.gotBranchRef, want)
 	}
 	if !strings.Contains(fake.gotUpdatedYAML, "tag: v1.2.0") {
 		t.Errorf("updated file content = %q, want it to contain the new tag", fake.gotUpdatedYAML)
@@ -149,7 +180,7 @@ func TestGitHubOpener_Open_DefaultsBaseBranchToMain(t *testing.T) {
 	repo := testRepo()
 	repo.BaseBranch = "" // unset - GitOpsRepo.BaseBranch's kubebuilder default only applies via the API server, not a plain Go struct in tests
 
-	if _, err := opener.Open(t.Context(), "test-token", repo, Fix{Repository: "r", CurrentTag: "v1", NewTag: "v2"}, testFindingForPR()); err != nil {
+	if _, _, err := opener.Open(t.Context(), "test-token", repo, Fix{Repository: "r", CurrentTag: "v1", NewTag: "v2"}, testFindingForPR(), allow); err != nil {
 		t.Fatal(err)
 	}
 	if fake.gotPRBase != testBaseBranch {
@@ -172,7 +203,7 @@ func TestGitHubOpener_Open_UsesRepoHost(t *testing.T) {
 	repo.Host = srv.URL + "/"
 	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
 
-	url, err := opener.Open(t.Context(), "test-token", repo, fix, testFindingForPR())
+	url, _, err := opener.Open(t.Context(), "test-token", repo, fix, testFindingForPR(), allow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +232,7 @@ func TestGitHubOpener_Open_HostGetsEnterpriseAPIPrefix(t *testing.T) {
 	repo.Host = srv.URL
 	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
 
-	if _, err := opener.Open(t.Context(), "test-token", repo, fix, testFindingForPR()); err != nil {
+	if _, _, err := opener.Open(t.Context(), "test-token", repo, fix, testFindingForPR(), allow); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(gotPath, "/api/v3/") {
@@ -209,50 +240,51 @@ func TestGitHubOpener_Open_HostGetsEnterpriseAPIPrefix(t *testing.T) {
 	}
 }
 
-// TestGitHubOpener_Open_BranchAlreadyExists_ProceedsAnyway is the regression for a retry after an
-// earlier attempt on this exact fingerprint created the branch but didn't get as far as opening
-// the pull request (see tryProposePullRequest's doc comment: that's the only way this function
-// runs twice for the same fingerprint). Treating GitHub's "already exists" as fatal here would
-// fail every subsequent retry permanently, since the branch name is deterministic.
-func TestGitHubOpener_Open_BranchAlreadyExists_ProceedsAnyway(t *testing.T) {
-	fake := &fakeGitHub{t: t, baseSHA: testBaseSHA, refAlreadyExists: true}
+// An attempt that failed after updating the file is continued: the file on the branch no longer has
+// the version it has on the base branch, and the budget was already charged.
+func TestGitHubOpener_Open_ContinuesFailedAttempt(t *testing.T) {
+	fake := &fakeGitHub{t: t, baseSHA: testBaseSHA, failPR: true}
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
 
 	opener := &GitHubOpener{BaseURL: srv.URL + "/"}
-	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
-
-	url, err := opener.Open(t.Context(), "test-token", testRepo(), fix, testFindingForPR())
-	if err != nil {
-		t.Fatalf("expected Open to proceed past an already-existing branch, got error: %v", err)
+	fix := Fix{Repository: testRepository, NewTag: testNewTag}
+	if _, _, err := opener.Open(t.Context(), "test-token", testRepo(), fix, testFindingForPR(), allow); err == nil {
+		t.Fatal("expected the first attempt to fail")
 	}
-	if url != testPRURL {
-		t.Errorf("Open() url = %q, want the created PR's html_url", url)
-	}
-	if !strings.Contains(fake.gotUpdatedYAML, "tag: v1.2.0") {
-		t.Errorf("updated file content = %q, want it to still contain the new tag", fake.gotUpdatedYAML)
+	fake.failPR = false
+	url, _, err := opener.Open(t.Context(), "test-token", testRepo(), fix, testFindingForPR(), refuse)
+	if err != nil || url != testPRURL {
+		t.Fatalf("second attempt = %q, %v, want the pull request", url, err)
 	}
 }
 
-func TestIsRefAlreadyExists(t *testing.T) {
-	alreadyExists := &github.ErrorResponse{
-		Response: &http.Response{StatusCode: http.StatusUnprocessableEntity},
-		Message:  "Reference already exists",
-	}
-	if !isRefAlreadyExists(alreadyExists) {
-		t.Error("isRefAlreadyExists() = false for GitHub's own already-exists response, want true")
-	}
-
-	otherUnprocessable := &github.ErrorResponse{
-		Response: &http.Response{StatusCode: http.StatusUnprocessableEntity},
-		Message:  "Validation Failed",
-	}
-	if isRefAlreadyExists(otherUnprocessable) {
-		t.Error("isRefAlreadyExists() = true for an unrelated 422, want false - it must not swallow other failures")
-	}
-
-	if isRefAlreadyExists(errors.New("some other error")) {
-		t.Error("isRefAlreadyExists() = true for a non-GitHub error, want false")
+func TestGitHubOpener_Open_ExistingPullRequests(t *testing.T) {
+	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
+	branch := branchName(testRepo(), fix)
+	const entry = `[{"state":%q,"html_url":"https://example.com/old","head":{"ref":%q,"repo":{"id":%d}},"base":{"repo":{"id":1}}}]`
+	for name, tt := range map[string]struct {
+		pulls, wantURL string
+		wantErr        error
+	}{
+		"open is reused":          {fmt.Sprintf(entry, "open", branch, 1), "https://example.com/old", nil},
+		"closed is not repeated":  {fmt.Sprintf(entry, "closed", branch, 1), "", ErrNothingToPropose},
+		"a fork's is ignored":     {fmt.Sprintf(entry, "open", branch, 2), testPRURL, nil},
+		"another's is ignored":    {fmt.Sprintf(entry, "open", "feature", 1), testPRURL, nil},
+		"a deleted fork's is too": {`[{"state":"open","head":{"ref":"` + branch + `","repo":null},"base":{"repo":{"id":1}}}]`, testPRURL, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeGitHub{t: t, baseSHA: testBaseSHA, pulls: tt.pulls}
+			srv := httptest.NewServer(fake.handler())
+			defer srv.Close()
+			url, created, err := (&GitHubOpener{BaseURL: srv.URL + "/"}).Open(t.Context(), "test-token", testRepo(), fix, testFindingForPR(), allow)
+			if created != (url == testPRURL) {
+				t.Errorf("created = %v for %q", created, url)
+			}
+			if url != tt.wantURL || !errors.Is(err, tt.wantErr) {
+				t.Errorf("Open() = %q, %v, want %q, %v", url, err, tt.wantURL, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -265,7 +297,7 @@ func TestGitHubOpener_Open_UnpatchableFile_CreatesNoBranch(t *testing.T) {
 	repo.YAMLPath = "image.missing"
 	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
 
-	if _, err := (&GitHubOpener{BaseURL: srv.URL + "/"}).Open(t.Context(), "test-token", repo, fix, testFindingForPR()); err == nil {
+	if _, _, err := (&GitHubOpener{BaseURL: srv.URL + "/"}).Open(t.Context(), "test-token", repo, fix, testFindingForPR(), allow); err == nil {
 		t.Fatal("expected an error for a path the file does not have")
 	}
 	if fake.gotBranchRef != "" {
