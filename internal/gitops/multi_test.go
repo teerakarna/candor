@@ -14,9 +14,9 @@ type recordingOpener struct {
 	err    error
 }
 
-func (o *recordingOpener) Open(context.Context, string, *candorv1alpha1.GitOpsRepo, Fix, *candorv1alpha1.Finding) (string, error) {
+func (o *recordingOpener) Open(context.Context, string, *candorv1alpha1.GitOpsRepo, Fix, *candorv1alpha1.Finding, Spend) (string, bool, error) {
 	o.called = true
-	return o.url, o.err
+	return o.url, true, o.err
 }
 
 func TestMultiOpener_Open_DispatchesByProvider(t *testing.T) {
@@ -37,7 +37,7 @@ func TestMultiOpener_Open_DispatchesByProvider(t *testing.T) {
 			m := &MultiOpener{GitHub: gh, GitLab: gl}
 
 			repo := &candorv1alpha1.GitOpsRepo{Provider: tt.provider}
-			url, err := m.Open(t.Context(), "token", repo, Fix{}, &candorv1alpha1.Finding{})
+			url, _, err := m.Open(t.Context(), "token", repo, Fix{}, &candorv1alpha1.Finding{}, allow)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -64,7 +64,7 @@ func TestMultiOpener_Open_UnknownProvider_Errors(t *testing.T) {
 	m := &MultiOpener{GitHub: gh, GitLab: gl}
 
 	repo := &candorv1alpha1.GitOpsRepo{Provider: "bitbucket"}
-	if _, err := m.Open(t.Context(), "token", repo, Fix{}, &candorv1alpha1.Finding{}); err == nil {
+	if _, _, err := m.Open(t.Context(), "token", repo, Fix{}, &candorv1alpha1.Finding{}, allow); err == nil {
 		t.Fatal("Open() error = nil, want an error for an unrecognised provider")
 	}
 	if gh.called || gl.called {
@@ -77,7 +77,7 @@ func TestMultiOpener_Open_PropagatesUnderlyingError(t *testing.T) {
 	gh := &recordingOpener{err: wantErr}
 	m := &MultiOpener{GitHub: gh, GitLab: &recordingOpener{}}
 
-	_, err := m.Open(t.Context(), "token", &candorv1alpha1.GitOpsRepo{}, Fix{}, &candorv1alpha1.Finding{})
+	_, _, err := m.Open(t.Context(), "token", &candorv1alpha1.GitOpsRepo{}, Fix{}, &candorv1alpha1.Finding{}, allow)
 	if !errors.Is(err, wantErr) {
 		t.Errorf("Open() error = %v, want %v propagated from the underlying opener", err, wantErr)
 	}

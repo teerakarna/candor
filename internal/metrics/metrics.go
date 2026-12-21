@@ -57,7 +57,7 @@ var (
 	// brakes exist to keep small.
 	PullRequestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "candor_pull_requests_total",
-		Help: "Total ProposePullRequest decisions following a recommendation to act, by result (success|error|no_mechanical_fix|budget_exhausted|global_budget_exhausted|audit_mode).",
+		Help: "Total ProposePullRequest decisions following a recommendation to act, by result (success|already_open|error|no_mechanical_fix|budget_exhausted|global_budget_exhausted|audit_mode).",
 	}, []string{labelResult})
 
 	// BudgetCallsUsed and BudgetCallsLimit are gauges per SignalPolicy - cardinality is bounded by

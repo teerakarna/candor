@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	gitlab "gitlab.com/gitlab-org/api/client-go"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
 )
@@ -30,10 +29,10 @@ type fakeGitLab struct {
 	gotMRSource     string
 	gotMRTarget     string
 
-	// branchAlreadyExists makes CreateBranch respond the way the real API does when the branch is
-	// already there (a retry after an earlier attempt got partway through) - 400 naming the
-	// branch, not a dedicated error type.
-	branchAlreadyExists bool
+	// branchYAML, mrs and failMR are fakeGitHub's branchYAML, pulls and failPR.
+	branchYAML string
+	mrs        string
+	failMR     bool
 }
 
 func (f *fakeGitLab) handler() http.HandlerFunc {
@@ -44,16 +43,26 @@ func (f *fakeGitLab) handler() http.HandlerFunc {
 			var body struct{ Branch, Ref string }
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.gotBranchName, f.gotBranchRef = body.Branch, body.Ref
-			if f.branchAlreadyExists {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = fmt.Fprintf(w, `{"message":"Branch %s already exists"}`, f.gotBranchName)
-				return
-			}
+			f.branchYAML = originalYAML
 			_, _ = fmt.Fprintf(w, `{"name":%q,"commit":{"id":"new-branch-commit-sha"}}`, f.gotBranchName)
 
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/repository/branches/"):
+			if f.branchYAML == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"name":"candor"}`)
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/merge_requests"):
+			_, _ = fmt.Fprint(w, cmp.Or(f.mrs, "[]"))
+
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/repository/files/"):
-			content := base64.StdEncoding.EncodeToString([]byte(originalYAML))
-			_, _ = fmt.Fprintf(w, `{"file_name":"values.yaml","file_path":"values.yaml","encoding":"base64","content":%q,"blob_id":"base-file-sha","last_commit_id":%q}`, content, testBaseSHA)
+			yaml := originalYAML
+			if strings.HasPrefix(r.URL.Query().Get("ref"), "candor/") {
+				yaml = f.branchYAML
+			}
+			content := base64.StdEncoding.EncodeToString([]byte(yaml))
+			_, _ = fmt.Fprintf(w, `{"file_name":"values.yaml","file_path":"values.yaml","encoding":"base64","content":%q,"blob_id":"base-file-sha","last_commit_id":%q}`, content, fileSHA(yaml))
 
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/repository/files/"):
 			var body struct {
@@ -62,10 +71,18 @@ func (f *fakeGitLab) handler() http.HandlerFunc {
 				LastCommitID string `json:"last_commit_id"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			f.gotUpdatedYAML, f.gotLastCommitID = body.Content, body.LastCommitID
+			if body.LastCommitID != fileSHA(f.branchYAML) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			f.gotUpdatedYAML, f.gotLastCommitID, f.branchYAML = body.Content, body.LastCommitID, body.Content
 			_, _ = fmt.Fprint(w, `{"file_path":"values.yaml","branch":"candor"}`)
 
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/merge_requests"):
+			if f.failMR {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			var body struct {
 				SourceBranch string `json:"source_branch"`
 				TargetBranch string `json:"target_branch"`
@@ -99,7 +116,7 @@ func TestGitLabOpener_Open_OpensExpectedMergeRequest(t *testing.T) {
 	repo.Host = srv.URL
 	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
 
-	url, err := opener.Open(t.Context(), "test-token", repo, fix, testFindingForPR())
+	url, _, err := opener.Open(t.Context(), "test-token", repo, fix, testFindingForPR(), allow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,8 +124,8 @@ func TestGitLabOpener_Open_OpensExpectedMergeRequest(t *testing.T) {
 	if url != "https://gitlab.com/acme/gitops/-/merge_requests/42" {
 		t.Errorf("Open() url = %q, want the created MR's web_url", url)
 	}
-	if want := "candor/trivy-abc123-0123456789ab"; fake.gotBranchName != want {
-		t.Errorf("branch created = %q, want %q (fingerprint-suffixed, so a later fix doesn't collide)", fake.gotBranchName, want)
+	if want := branchName(repo, fix); fake.gotBranchName != want {
+		t.Errorf("branch created = %q, want %q", fake.gotBranchName, want)
 	}
 	if fake.gotBranchRef != testBaseBranch {
 		t.Errorf("branch ref = %q, want the base branch name %q (GitLab's CreateBranch Ref accepts a name directly, no separate GetBranch call needed)", fake.gotBranchRef, testBaseBranch)
@@ -119,8 +136,8 @@ func TestGitLabOpener_Open_OpensExpectedMergeRequest(t *testing.T) {
 	if !strings.Contains(fake.gotUpdatedYAML, "repository: ghcr.io/foo/bar") {
 		t.Errorf("updated file content lost an unrelated field: %q", fake.gotUpdatedYAML)
 	}
-	if fake.gotLastCommitID != testBaseSHA {
-		t.Errorf("update's last_commit_id = %q, want the fetched file's own last_commit_id %q (the optimistic-concurrency guard)", fake.gotLastCommitID, testBaseSHA)
+	if fake.gotLastCommitID != fileSHA(originalYAML) {
+		t.Errorf("update's last_commit_id = %q, want the fetched file's own last_commit_id %q (the optimistic-concurrency guard)", fake.gotLastCommitID, fileSHA(originalYAML))
 	}
 	if fake.gotMRSource != fake.gotBranchName {
 		t.Errorf("MR source branch = %q, want it to match the branch just created (%q)", fake.gotMRSource, fake.gotBranchName)
@@ -140,7 +157,7 @@ func TestGitLabOpener_Open_DefaultsBaseBranchToMain(t *testing.T) {
 	repo.Host = srv.URL
 	repo.BaseBranch = "" // unset - GitOpsRepo.BaseBranch's kubebuilder default only applies via the API server
 
-	if _, err := opener.Open(t.Context(), "test-token", repo, Fix{Repository: "r", CurrentTag: "v1", NewTag: "v2"}, testFindingForPR()); err != nil {
+	if _, _, err := opener.Open(t.Context(), "test-token", repo, Fix{Repository: "r", CurrentTag: "v1", NewTag: "v2"}, testFindingForPR(), allow); err != nil {
 		t.Fatal(err)
 	}
 	if fake.gotMRTarget != testBaseBranch {
@@ -148,28 +165,48 @@ func TestGitLabOpener_Open_DefaultsBaseBranchToMain(t *testing.T) {
 	}
 }
 
-// TestGitLabOpener_Open_BranchAlreadyExists_ProceedsAnyway mirrors
-// TestGitHubOpener_Open_BranchAlreadyExists_ProceedsAnyway - same retry-after-partial-failure
-// reasoning, GitLab's own error shape for it (400, not a dedicated error type).
-func TestGitLabOpener_Open_BranchAlreadyExists_ProceedsAnyway(t *testing.T) {
-	fake := &fakeGitLab{t: t, branchAlreadyExists: true}
+func TestGitLabOpener_Open_ContinuesFailedAttempt(t *testing.T) {
+	fake := &fakeGitLab{t: t, failMR: true}
 	srv := httptest.NewServer(fake.handler())
 	defer srv.Close()
 
-	opener := &GitLabOpener{}
 	repo := testGitLabRepo()
 	repo.Host = srv.URL
-	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
+	fix := Fix{Repository: testRepository, NewTag: testNewTag}
+	if _, _, err := (&GitLabOpener{}).Open(t.Context(), "test-token", repo, fix, testFindingForPR(), allow); err == nil {
+		t.Fatal("expected the first attempt to fail")
+	}
+	fake.failMR = false
+	if _, _, err := (&GitLabOpener{}).Open(t.Context(), "test-token", repo, fix, testFindingForPR(), refuse); err != nil {
+		t.Fatalf("second attempt: %v", err)
+	}
+}
 
-	url, err := opener.Open(t.Context(), "test-token", repo, fix, testFindingForPR())
-	if err != nil {
-		t.Fatalf("expected Open to proceed past an already-existing branch, got error: %v", err)
-	}
-	if url != "https://gitlab.com/acme/gitops/-/merge_requests/42" {
-		t.Errorf("Open() url = %q, want the created MR's web_url", url)
-	}
-	if !strings.Contains(fake.gotUpdatedYAML, "tag: v1.2.0") {
-		t.Errorf("updated file content = %q, want it to still contain the new tag", fake.gotUpdatedYAML)
+func TestGitLabOpener_Open_ExistingMergeRequests(t *testing.T) {
+	const newURL, oldURL = "https://gitlab.com/acme/gitops/-/merge_requests/42", "https://example.com/old"
+	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
+	branch := branchName(testGitLabRepo(), fix)
+	const entry = `[{"state":%q,"web_url":"https://example.com/old","source_branch":%q,"source_project_id":%d,"target_project_id":1}]`
+	for name, tt := range map[string]struct {
+		mrs, wantURL string
+		wantErr      error
+	}{
+		"open is reused":         {fmt.Sprintf(entry, "opened", branch, 1), oldURL, nil},
+		"closed is not repeated": {fmt.Sprintf(entry, "closed", branch, 1), "", ErrNothingToPropose},
+		"merged is not repeated": {fmt.Sprintf(entry, "merged", branch, 1), "", ErrNothingToPropose},
+		"a fork's is ignored":    {fmt.Sprintf(entry, "opened", branch, 2), newURL, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeGitLab{t: t, mrs: tt.mrs}
+			srv := httptest.NewServer(fake.handler())
+			defer srv.Close()
+			repo := testGitLabRepo()
+			repo.Host = srv.URL
+			url, _, err := (&GitLabOpener{}).Open(t.Context(), "test-token", repo, fix, testFindingForPR(), allow)
+			if url != tt.wantURL || !errors.Is(err, tt.wantErr) {
+				t.Errorf("Open() = %q, %v, want %q, %v", url, err, tt.wantURL, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -192,39 +229,17 @@ func TestGitLabOpener_Open_DoesNotRetryOnServerError(t *testing.T) {
 	repo.Host = server.URL
 
 	start := time.Now()
-	_, err := opener.Open(t.Context(), "test-token", repo, Fix{}, testFindingForPR())
+	_, _, err := opener.Open(t.Context(), "test-token", repo, Fix{}, testFindingForPR(), allow)
 	elapsed := time.Since(start)
 
 	if err == nil {
-		t.Fatal("Open() error = nil, want an error from the failing CreateBranch call")
+		t.Fatal("Open() error = nil, want an error from the failing first call")
 	}
 	if got := requestCount.Load(); got != 1 {
 		t.Errorf("requests received = %d, want exactly 1 - retries must be disabled, or a degraded instance could hold this call open for minutes instead of failing fast", got)
 	}
 	if elapsed > 5*time.Second {
 		t.Errorf("Open() took %v, want it to fail fast - with retries disabled there's no backoff to wait through", elapsed)
-	}
-}
-
-func TestIsBranchAlreadyExists(t *testing.T) {
-	alreadyExists := &gitlab.ErrorResponse{
-		Response: &http.Response{StatusCode: http.StatusBadRequest},
-		Message:  "Branch candor/foo already exists",
-	}
-	if !isBranchAlreadyExists(alreadyExists) {
-		t.Error("isBranchAlreadyExists() = false for GitLab's own already-exists response, want true")
-	}
-
-	otherBadRequest := &gitlab.ErrorResponse{
-		Response: &http.Response{StatusCode: http.StatusBadRequest},
-		Message:  "Branch name is invalid",
-	}
-	if isBranchAlreadyExists(otherBadRequest) {
-		t.Error("isBranchAlreadyExists() = true for an unrelated 400, want false - it must not swallow other failures")
-	}
-
-	if isBranchAlreadyExists(errors.New("some other error")) {
-		t.Error("isBranchAlreadyExists() = true for a non-GitLab error, want false")
 	}
 }
 
@@ -238,7 +253,7 @@ func TestGitLabOpener_Open_UnpatchableFile_CreatesNoBranch(t *testing.T) {
 	repo.YAMLPath = "image.missing"
 	fix := Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: testNewTag}
 
-	if _, err := (&GitLabOpener{}).Open(t.Context(), "test-token", repo, fix, testFindingForPR()); err == nil {
+	if _, _, err := (&GitLabOpener{}).Open(t.Context(), "test-token", repo, fix, testFindingForPR(), allow); err == nil {
 		t.Fatal("expected an error for a path the file does not have")
 	}
 	if fake.gotBranchName != "" {

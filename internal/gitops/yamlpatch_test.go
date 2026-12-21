@@ -7,6 +7,11 @@ import (
 	yaml "go.yaml.in/yaml/v3"
 )
 
+func setYAMLPath(data []byte, path, value string) ([]byte, error) {
+	out, _, err := replaceYAMLPath(data, path, value)
+	return out, err
+}
+
 func TestSetYAMLPath_NestedScalar(t *testing.T) {
 	input := `# a comment worth preserving
 image:
@@ -148,6 +153,62 @@ func TestSetYAMLPath_BrokenDocument_Errors(t *testing.T) {
 	for _, in := range []string{"key: [unclosed\n", "tag: v1\n---\nkey: [unclosed\n", "tag: v1\n...\ntag: v1\n"} {
 		if _, err := setYAMLPath([]byte(in), "tag", "v2"); err == nil || !strings.Contains(err.Error(), "parsing yaml") {
 			t.Errorf("input %q: err = %v, want a parse error", in, err)
+		}
+	}
+}
+
+// Only the tag's own bytes change, whatever the file looks like around it.
+func TestReplaceYAMLPath_ChangesNothingElse(t *testing.T) {
+	const file = `# values
+
+replicas:   3
+
+image:
+  repository: ghcr.io/foo/bar
+  tag: %s   # keep in step with the chart
+
+env:
+- name: A
+  value: "x"
+
+
+list: [ a,b ]
+`
+	for old, want := range map[string]string{
+		testCurrentTag: "v1.2.0", `"v1.0.0"`: `"v1.2.0"`, "'v1.0.0'": "'v1.2.0'", "&t v1.0.0": "&t v1.2.0",
+		"!!str v1.0.0": "v1.2.0", `"v1\x2e0"`: `"v1.2.0"`, "'it''s'": "'v1.2.0'",
+	} {
+		out, err := setYAMLPath([]byte(strings.Replace(file, "%s", old, 1)), "image.tag", "v1.2.0")
+		if err != nil {
+			t.Errorf("old %s: %v", old, err)
+		} else if want := strings.Replace(file, "%s", want, 1); string(out) != want {
+			t.Errorf("old %s: output = %s", old, out)
+		}
+	}
+
+	out, err := setYAMLPath([]byte("\"é\": {name: ü, tag: v1, x: 1}\n"), "é.tag", "v2")
+	if want := "\"é\": {name: ü, tag: v2, x: 1}\n"; err != nil || string(out) != want {
+		t.Errorf("flow mapping: output = %q, %v, want %q", out, err, want)
+	}
+}
+
+func TestReplaceYAMLPath_OddPositions(t *testing.T) {
+	for in, want := range map[string]string{
+		"\uFEFFtag: v1\n":        "\uFEFFtag: v2\n",
+		"\uFEFFa: 1\ntag: v1\n":  "\uFEFFa: 1\ntag: v2\n",
+		"tag: &a\n  v1\nb: *a\n": "tag: &a\n  v2\nb: *a\n",
+		"tag: !!str\n  v1\n":     "tag: v2\n",
+	} {
+		if out, err := setYAMLPath([]byte(in), "tag", "v2"); err != nil || string(out) != want {
+			t.Errorf("input %q: output = %q, %v, want %q", in, out, err, want)
+		}
+	}
+}
+
+func TestReplaceYAMLPath_RefusesWhatItCannotReplaceInPlace(t *testing.T) {
+	for _, in := range []string{"tag: |\n  v1\n", "tag: v1\n  more\n"} {
+		if out, err := setYAMLPath([]byte(in), "tag", "v2"); err == nil {
+			t.Errorf("input %q: output = %q, want an error", in, out)
 		}
 	}
 }

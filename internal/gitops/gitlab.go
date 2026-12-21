@@ -19,10 +19,8 @@ package gitops
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	gitlab "gitlab.com/gitlab-org/api/client-go"
 
@@ -30,11 +28,10 @@ import (
 )
 
 // GitLabOpener implements Opener against the GitLab REST API. Same per-call authentication and
-// idempotent-branch-creation posture as GitHubOpener - see its own doc comments, which this
-// mirrors deliberately rather than inventing a different shape for the second backend.
+// sequence of steps (propose) as GitHubOpener.
 type GitLabOpener struct{}
 
-func (o *GitLabOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding) (string, error) {
+func (o *GitLabOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding, spend Spend) (string, bool, error) {
 	opts := []gitlab.ClientOptionFunc{
 		gitlab.WithHTTPClient(&http.Client{Timeout: httpTimeout}),
 		// The client library wraps every call in retryablehttp, which retries a failing request
@@ -54,7 +51,7 @@ func (o *GitLabOpener) Open(ctx context.Context, token string, repo *candorv1alp
 	}
 	client, err := gitlab.NewClient(token, opts...)
 	if err != nil {
-		return "", fmt.Errorf("building GitLab client: %w", err)
+		return "", false, fmt.Errorf("building GitLab client: %w", err)
 	}
 
 	// GitLab's project path, not a numeric ID - Owner may itself be a multi-segment namespace path
@@ -63,68 +60,80 @@ func (o *GitLabOpener) Open(ctx context.Context, token string, repo *candorv1alp
 	// the correct thing to pass, not something this code needs to encode itself.
 	project := repo.Owner + "/" + repo.Repo
 
-	base := repo.BaseBranch
-	if base == "" {
-		base = defaultBaseBranch
-	}
+	return propose(ctx, &gitLabForge{client: client, project: project, path: repo.Path}, repo, fix, finding, spend)
+}
 
-	// Read and patch before creating the branch, so a file that cannot be patched leaves no
-	// branch behind in the target repo.
-	file, _, err := client.RepositoryFiles.GetFile(project, repo.Path, &gitlab.GetFileOptions{Ref: &base}, gitlab.WithContext(ctx))
+type gitLabForge struct {
+	client  *gitlab.Client
+	project string
+	path    string
+}
+
+// readFile's version is the file's last commit, GitLab's optimistic-concurrency guard: without it a
+// write between the read and updateFile is silently overwritten instead of rejected.
+func (f *gitLabForge) readFile(ctx context.Context, branch string) ([]byte, string, error) {
+	file, _, err := f.client.RepositoryFiles.GetFile(f.project, f.path, &gitlab.GetFileOptions{Ref: &branch}, gitlab.WithContext(ctx))
 	if err != nil {
-		return "", fmt.Errorf("getting %s: %w", repo.Path, err)
+		return nil, "", err
 	}
 	raw, err := decodeFileContent(file)
+	return raw, file.LastCommitID, err
+}
+
+func (f *gitLabForge) pullRequest(ctx context.Context, branch string) (openURL string, closed bool, err error) {
+	mrs, _, err := f.client.MergeRequests.ListProjectMergeRequests(f.project, &gitlab.ListProjectMergeRequestsOptions{
+		State: new("all"), SourceBranch: &branch, PerPage: 100,
+	}, gitlab.WithContext(ctx))
 	if err != nil {
-		return "", fmt.Errorf("decoding %s: %w", repo.Path, err)
+		return "", false, err
 	}
-
-	patched, err := setYAMLPath(raw, repo.YAMLPath, fix.NewTag)
-	if err != nil {
-		return "", fmt.Errorf("patching %s at %s: %w", repo.Path, repo.YAMLPath, err)
+	for _, mr := range mrs {
+		// A fork can have a branch of the same name.
+		if mr.SourceBranch != branch || mr.SourceProjectID != mr.TargetProjectID {
+			continue
+		}
+		if mr.State == "opened" || mr.State == "locked" {
+			return mr.WebURL, false, nil
+		}
+		closed = true
 	}
+	return "", closed, nil
+}
 
-	// Fingerprint-suffixed and treated as idempotent - see GitHubOpener.Open's own comment on this
-	// branch name for the full reasoning (a retry after an earlier attempt got partway through must
-	// proceed past an already-existing branch, not fail permanently).
-	//
-	// Ref takes a branch name directly (GitLab API docs: "Branch name or commit SHA to create
-	// branch from"), so there's no need for a separate GetBranch call to resolve base to a commit
-	// SHA first - one fewer round trip, and one fewer place a self-hosted/proxied instance
-	// returning an unexpected response shape could crash this call.
-	branch := branchName(finding)
-	if _, _, err := client.Branches.CreateBranch(project, &gitlab.CreateBranchOptions{
-		Branch: &branch,
-		Ref:    &base,
-	}, gitlab.WithContext(ctx)); err != nil && !isBranchAlreadyExists(err) {
-		return "", fmt.Errorf("creating branch %s: %w", branch, err)
+func (f *gitLabForge) branchExists(ctx context.Context, branch string) (bool, error) {
+	_, resp, err := f.client.Branches.GetBranch(f.project, branch, gitlab.WithContext(ctx))
+	if resp != nil && resp.StatusCode == http.StatusNotFound {
+		return false, nil
 	}
+	return err == nil, err
+}
 
-	title := prTitle(fix)
-	patchedStr := string(patched)
-	if _, _, err := client.RepositoryFiles.UpdateFile(project, repo.Path, &gitlab.UpdateFileOptions{
+func (f *gitLabForge) createBranch(ctx context.Context, branch, base string) error {
+	// Ref takes a branch name directly, so base does not have to be resolved to a commit first.
+	_, _, err := f.client.Branches.CreateBranch(f.project, &gitlab.CreateBranchOptions{Branch: &branch, Ref: &base}, gitlab.WithContext(ctx))
+	return err
+}
+
+func (f *gitLabForge) updateFile(ctx context.Context, branch, message, version string, content []byte) error {
+	_, _, err := f.client.RepositoryFiles.UpdateFile(f.project, f.path, &gitlab.UpdateFileOptions{
 		Branch:        &branch,
-		Content:       &patchedStr,
-		CommitMessage: &title,
-		// LastCommitID is GitLab's optimistic-concurrency guard, mirroring GitHubOpener's own use
-		// of content.SHA in its UpdateFile call - without it, a write between GetFile and here
-		// (a human edit, an overlapping reconcile) is silently overwritten instead of rejected.
-		LastCommitID: &file.LastCommitID,
-	}, gitlab.WithContext(ctx)); err != nil {
-		return "", fmt.Errorf("updating %s on %s: %w", repo.Path, branch, err)
-	}
+		Content:       new(string(content)),
+		CommitMessage: &message,
+		LastCommitID:  &version,
+	}, gitlab.WithContext(ctx))
+	return err
+}
 
-	body := prBody(fix, finding)
-	mr, _, err := client.MergeRequests.CreateMergeRequest(project, &gitlab.CreateMergeRequestOptions{
+func (f *gitLabForge) createPullRequest(ctx context.Context, branch, base, title, body string) (string, error) {
+	mr, _, err := f.client.MergeRequests.CreateMergeRequest(f.project, &gitlab.CreateMergeRequestOptions{
 		Title:        &title,
 		SourceBranch: &branch,
 		TargetBranch: &base,
 		Description:  &body,
 	}, gitlab.WithContext(ctx))
 	if err != nil {
-		return "", fmt.Errorf("creating merge request: %w", err)
+		return "", err
 	}
-
 	return mr.WebURL, nil
 }
 
@@ -136,14 +145,4 @@ func decodeFileContent(file *gitlab.File) ([]byte, error) {
 		return []byte(file.Content), nil
 	}
 	return base64.StdEncoding.DecodeString(file.Content)
-}
-
-// isBranchAlreadyExists reports whether err is GitLab's response to creating a branch that already
-// exists - a 400 Bad Request naming the branch, not a dedicated error type, mirroring
-// isRefAlreadyExists's own GitHub equivalent for the identical retry-after-partial-failure reason.
-func isBranchAlreadyExists(err error) bool {
-	var glErr *gitlab.ErrorResponse
-	return errors.As(err, &glErr) &&
-		glErr.HasStatusCode(http.StatusBadRequest) &&
-		strings.Contains(strings.ToLower(glErr.Message), "already exists")
 }

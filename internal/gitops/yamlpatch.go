@@ -5,18 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	yaml "go.yaml.in/yaml/v3"
 )
 
-// setYAMLPath replaces the scalar value at the dot-separated path within a YAML document,
-// preserving everything else in the document (comments, key order, quoting style) exactly - it
-// mutates one node in the parsed tree and re-serializes, rather than round-tripping through a
-// generic map, which would lose formatting a real GitOps repo's maintainers rely on.
-func setYAMLPath(data []byte, path, value string) ([]byte, error) {
-	// A file can hold several documents. Only the one holding the path is re-serialized; the
-	// others are kept byte for byte, so the proposal neither deletes nor reformats them.
+// replaceYAMLPath replaces the scalar at the dot-separated path within a YAML file and returns the
+// file and the value the path held before. Only the bytes of that scalar change, so a reviewer sees
+// a one-line diff and the file keeps the formatting its maintainers rely on.
+func replaceYAMLPath(data []byte, path, value string) ([]byte, string, error) {
+	// A file can hold several documents, and the path must be in exactly one of them.
 	parts := splitDocuments(data)
 	at := -1
 	var node *yaml.Node
@@ -28,20 +29,12 @@ func setYAMLPath(data []byte, path, value string) ([]byte, error) {
 		// copy would deploy mixed versions, so no proposal is safer than a partial one.
 		dec := yaml.NewDecoder(bytes.NewReader(part))
 		if err := dec.Decode(&d); err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("parsing yaml: %w", err)
+			return nil, "", fmt.Errorf("parsing yaml: %w", err)
 		}
 		// A document that follows "..." without a "---" is not split off, and would go unsearched.
 		var extra yaml.Node
 		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("parsing yaml: a document after \"...\" must start with \"---\"")
-		}
-		// Comments after "..." would be read into the document and written twice, once by the
-		// encoder and once with the kept end, so take the document from the text before "...".
-		if end := documentEndAt(part); end < len(part) {
-			d = yaml.Node{}
-			if err := yaml.Unmarshal(part[:end], &d); err != nil {
-				return nil, fmt.Errorf("parsing yaml: %w", err)
-			}
+			return nil, "", fmt.Errorf("parsing yaml: a document after \"...\" must start with \"---\"")
 		}
 		if len(d.Content) == 0 {
 			continue
@@ -54,54 +47,159 @@ func setYAMLPath(data []byte, path, value string) ([]byte, error) {
 			continue
 		}
 		if node != nil {
-			return nil, fmt.Errorf("yaml path %q is in more than one document", path)
+			return nil, "", fmt.Errorf("yaml path %q is in more than one document", path)
 		}
 		at, node, doc = i, found, d
 	}
 	if node == nil {
 		if firstErr == nil {
-			return nil, fmt.Errorf("empty yaml document")
+			return nil, "", fmt.Errorf("empty yaml document")
 		}
-		return nil, firstErr
+		return nil, "", firstErr
 	}
 
-	node.Value = value
-	// An image tag is a string. Keeping the old node's type would write "tag: !!float 1.25.4" over
-	// an unquoted 1.25, which does not parse.
-	node.Tag = "!!str"
-	node.Style &^= yaml.TaggedStyle
-	// The encoder quotes words such as "on", which YAML 1.1 readers take as booleans, only when it
-	// encodes a Go string, so take its choice of quoting from there.
-	var encoded yaml.Node
-	if err := encoded.Encode(value); err != nil {
+	previous := scalarText(node)
+	patched, err := replaceScalar(parts[at], node, value)
+	if err != nil {
+		return nil, "", fmt.Errorf("replacing the value at %q: %w", path, err)
+	}
+
+	// The position and text of the old value come from the parser's marks, so check the result: the
+	// patched document must be the old one with this one value changed.
+	node.Kind, node.Tag, node.Value = yaml.ScalarNode, "!!str", value
+	var got yaml.Node
+	if err := yaml.Unmarshal(patched, &got); err != nil || !sameContent(&doc, &got) {
+		return nil, "", fmt.Errorf("replacing the value at %q would change more than that value", path)
+	}
+
+	parts[at] = patched
+	return bytes.Join(parts, nil), previous, nil
+}
+
+// replaceScalar writes value over the text of node in part, keeping the old quoting style.
+func replaceScalar(part []byte, node *yaml.Node, value string) ([]byte, error) {
+	start, err := offsetOf(part, node.Line, node.Column)
+	if err != nil {
+		return nil, err
+	}
+	end := start
+	// A tag or an anchor comes before the value. The tag goes, because the new value is a string
+	// whatever the old one was; the anchor stays.
+	for end < len(part) && (part[end] == '!' || part[end] == '&') {
+		n := bytes.IndexAny(part[end:], " \t\r\n")
+		if n < 0 {
+			return nil, errors.New("no value after its tag or anchor")
+		}
+		next := end + n + len(part[end+n:]) - len(bytes.TrimLeft(part[end+n:], " \t\r\n"))
+		if part[end] == '&' {
+			start = next
+		}
+		end = next
+	}
+
+	// The encoder quotes what would not read back as a string, including words such as "on" that
+	// YAML 1.1 readers take as booleans.
+	encoded, err := yaml.Marshal(value)
+	if err != nil {
 		return nil, fmt.Errorf("encoding value: %w", err)
 	}
-	if node.Style == 0 {
-		node.Style = encoded.Style
-	}
+	text := strings.TrimSuffix(string(encoded), "\n")
 
-	patched, err := yaml.Marshal(&doc)
-	if err != nil {
-		return nil, fmt.Errorf("marshaling yaml: %w", err)
+	rest := part[end:]
+	switch {
+	case node.Style&yaml.DoubleQuotedStyle != 0:
+		n := closingQuote(rest, '"')
+		if n < 0 {
+			return nil, errors.New("no closing quote")
+		}
+		end += n
+		text = strconv.Quote(value)
+	case node.Style&yaml.SingleQuotedStyle != 0:
+		n := closingQuote(rest, '\'')
+		if n < 0 {
+			return nil, errors.New("no closing quote")
+		}
+		end += n
+		text = "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	case node.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0:
+		return nil, errors.New("it is a block scalar, not a value on one line")
+	case node.Value == "":
+		// "tag:" with nothing after it. The mark is right behind the colon.
+		text = " " + text
+	case bytes.HasPrefix(rest, []byte(node.Value)):
+		end += len(node.Value)
+	default:
+		return nil, errors.New("its text was not found where the parser reported it")
 	}
-	// Marshal writes neither the document's directives nor its "---" line, so put them back.
-	patched = append(documentHeader(parts[at]), patched...)
-	// Marshal writes "\n" line ends, so match a document that used "\r\n".
-	if bytes.Contains(parts[at], []byte("\r\n")) {
-		patched = bytes.ReplaceAll(patched, []byte("\n"), []byte("\r\n"))
-	}
-	// Nor its "..." end line, nor the next document's directives after that.
-	patched = append(patched, documentEnd(parts[at])...)
+	return slices.Concat(part[:start], []byte(text), part[end:]), nil
+}
 
-	var out bytes.Buffer
-	for i, part := range parts {
-		if i == at {
-			out.Write(patched)
-		} else {
-			out.Write(part)
+// closingQuote returns the length of the quoted scalar text starts with, or -1.
+func closingQuote(text []byte, quote byte) int {
+	if len(text) == 0 || text[0] != quote {
+		return -1
+	}
+	for i := 1; i < len(text); i++ {
+		switch {
+		case quote == '"' && text[i] == '\\':
+			i++
+		case text[i] == quote && quote == '\'' && i+1 < len(text) && text[i+1] == quote:
+			i++
+		case text[i] == quote:
+			return i + 1
 		}
 	}
-	return out.Bytes(), nil
+	return -1
+}
+
+// offsetOf turns the parser's line and column, both from 1 and the column in characters, into an
+// offset in part.
+func offsetOf(part []byte, line, column int) (int, error) {
+	at := 0
+	for range line - 1 {
+		if at >= len(part) {
+			return 0, errors.New("its line is outside the document")
+		}
+		at += len(nextLine(part, at))
+	}
+	// The parser does not count a byte order mark as a column.
+	if bom := []byte("\uFEFF"); at == 0 && bytes.HasPrefix(part, bom) {
+		at = len(bom)
+	}
+	for range column - 1 {
+		if at >= len(part) {
+			return 0, errors.New("its column is outside the document")
+		}
+		_, size := utf8.DecodeRune(part[at:])
+		at += size
+	}
+	return at, nil
+}
+
+// sameContent reports whether two documents hold the same content, whatever their formatting.
+func sameContent(a, b *yaml.Node) bool {
+	return a.Kind == b.Kind && a.ShortTag() == b.ShortTag() && a.Value == b.Value && a.Anchor == b.Anchor &&
+		slices.EqualFunc(a.Content, b.Content, sameContent)
+}
+
+// scalarText is node's value as a reader of the file sees it. An unquoted 1.10 is the number 1.1
+// to Helm, so it is not the tag "1.10".
+func scalarText(node *yaml.Node) string {
+	switch node.ShortTag() {
+	case "!!null":
+		return ""
+	case "!!float":
+		var f float64
+		if node.Decode(&f) == nil {
+			return strconv.FormatFloat(f, 'f', -1, 64)
+		}
+	case "!!int":
+		var i int64
+		if node.Decode(&i) == nil {
+			return strconv.FormatInt(i, 10)
+		}
+	}
+	return node.Value
 }
 
 // splitDocuments cuts data before every line that starts a document. A "---" at the start of a
@@ -135,42 +233,6 @@ func splitDocuments(data []byte) [][]byte {
 		i += len(line)
 	}
 	return append(parts, data[start:])
-}
-
-// documentHeader returns the directive lines and the "---" line that open part, written the way
-// they were before the document's content.
-func documentHeader(part []byte) []byte {
-	var header []byte
-	for i := 0; i < len(part); {
-		line := nextLine(part, i)
-		i += len(line)
-		switch t := bytes.TrimSpace(line); {
-		case isDocumentStart(line):
-			return append(header, "---\n"...)
-		case len(line) > 0 && line[0] == '%':
-			header = append(append(header, bytes.TrimRight(line, "\r\n")...), '\n')
-		case len(t) > 0 && t[0] != '#':
-			return header
-		}
-	}
-	return header
-}
-
-// documentEnd returns part from its "..." line on, or nothing if it has none.
-func documentEnd(part []byte) []byte {
-	return part[documentEndAt(part):]
-}
-
-// documentEndAt returns where part's "..." line starts, or len(part) if it has none.
-func documentEndAt(part []byte) int {
-	for i := 0; i < len(part); {
-		line := nextLine(part, i)
-		if isMarker(line, "...") {
-			return i
-		}
-		i += len(line)
-	}
-	return len(part)
 }
 
 // nextLine returns the line of data that starts at i, with its newline.

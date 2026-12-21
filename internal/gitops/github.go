@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/google/go-github/v76/github"
@@ -14,7 +13,7 @@ import (
 )
 
 // httpTimeout bounds every GitHub REST call Open makes. Without it, go-github's default client has
-// none at all - a hung or slow response during any of the five sequential calls in Open would
+// none at all - a hung or slow response during any of the sequential calls in Open would
 // block the calling reconcile indefinitely, and FindingReconciler runs with controller-runtime's
 // default of one worker, so that stalls every Finding in every namespace, not just this one.
 // Matches internal/llm/anthropic's own client timeout.
@@ -24,8 +23,10 @@ const httpTimeout = 30 * time.Second
 // tests substitute a fake pointed at an httptest.Server (see github_test.go) - the same
 // "fake but interface-real" posture internal/llm.Client already uses, so the reconciler wiring is
 // exercised for real without ever making a live GitHub call in CI.
+//
+// created is false when prURL is a pull request that was already open.
 type Opener interface {
-	Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding) (prURL string, err error)
+	Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding, spend Spend) (prURL string, created bool, err error)
 }
 
 // GitHubOpener implements Opener against the GitHub REST API via go-github. It authenticates
@@ -40,7 +41,7 @@ type GitHubOpener struct {
 	BaseURL string
 }
 
-func (o *GitHubOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding) (string, error) {
+func (o *GitHubOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding, spend Spend) (string, bool, error) {
 	client := github.NewClient(&http.Client{Timeout: httpTimeout}).WithAuthToken(token)
 	apiBaseURL := repo.Host
 	if apiBaseURL == "" {
@@ -54,85 +55,93 @@ func (o *GitHubOpener) Open(ctx context.Context, token string, repo *candorv1alp
 		var err error
 		client, err = client.WithEnterpriseURLs(apiBaseURL, apiBaseURL)
 		if err != nil {
-			return "", fmt.Errorf("parsing base URL: %w", err)
+			return "", false, fmt.Errorf("parsing base URL: %w", err)
 		}
 	}
 
-	base := repo.BaseBranch
-	if base == "" {
-		base = defaultBaseBranch
-	}
+	return propose(ctx, &gitHubForge{client: client, repo: repo}, repo, fix, finding, spend)
+}
 
-	baseRef, _, err := client.Git.GetRef(ctx, repo.Owner, repo.Repo, "heads/"+base)
-	if err != nil {
-		return "", fmt.Errorf("getting base ref heads/%s: %w", base, err)
-	}
+type gitHubForge struct {
+	client *github.Client
+	repo   *candorv1alpha1.GitOpsRepo
+}
 
-	// Read and patch before creating the branch, so a file that cannot be patched leaves no
-	// branch behind in the target repo.
-	content, _, _, err := client.Repositories.GetContents(ctx, repo.Owner, repo.Repo, repo.Path, &github.RepositoryContentGetOptions{Ref: base})
+func (f *gitHubForge) readFile(ctx context.Context, branch string) ([]byte, string, error) {
+	content, _, _, err := f.client.Repositories.GetContents(ctx, f.repo.Owner, f.repo.Repo, f.repo.Path, &github.RepositoryContentGetOptions{Ref: branch})
 	if err != nil {
-		return "", fmt.Errorf("getting %s: %w", repo.Path, err)
+		return nil, "", err
+	}
+	if content == nil {
+		return nil, "", errors.New("it is a directory")
 	}
 	raw, err := content.GetContent()
-	if err != nil {
-		return "", fmt.Errorf("decoding %s: %w", repo.Path, err)
-	}
+	return []byte(raw), content.GetSHA(), err
+}
 
-	patched, err := setYAMLPath([]byte(raw), repo.YAMLPath, fix.NewTag)
+func (f *gitHubForge) pullRequest(ctx context.Context, branch string) (openURL string, closed bool, err error) {
+	// The head filter needs the owner's current name. The other calls follow GitHub's redirect from
+	// an old one, but this filter silently matches nothing.
+	current, _, err := f.client.Repositories.Get(ctx, f.repo.Owner, f.repo.Repo)
 	if err != nil {
-		return "", fmt.Errorf("patching %s at %s: %w", repo.Path, repo.YAMLPath, err)
+		return "", false, err
 	}
+	prs, _, err := f.client.PullRequests.List(ctx, f.repo.Owner, f.repo.Repo, &github.PullRequestListOptions{
+		State: "all", Head: current.GetOwner().GetLogin() + ":" + branch, PerPage: 100,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	for _, pr := range prs {
+		// GitHub ignores a head filter it does not understand and returns every pull request, and a
+		// fork can have a branch of the same name.
+		if pr.GetHead().GetRef() != branch || pr.GetHead().GetRepo().GetID() != pr.GetBase().GetRepo().GetID() {
+			continue
+		}
+		if pr.GetState() == "open" {
+			return pr.GetHTMLURL(), false, nil
+		}
+		closed = true
+	}
+	return "", closed, nil
+}
 
-	// Fingerprint-suffixed, not just the Finding name: NeedsEnrichment only lets this run once per
-	// distinct fingerprint, but a Finding can go through several fixes over its lifetime (content
-	// changes, gets fixed, recurs differently) and each needs its own branch rather than colliding
-	// with a leftover one from a prior attempt.
-	//
-	// Creation is treated as idempotent: if the branch already exists, that's expected on a retry
-	// after an earlier attempt for this exact fingerprint got partway through (e.g. the branch was
-	// created but the pull request wasn't, because that's the only way this function runs twice
-	// for the same fingerprint - see FindingReconciler.tryProposePullRequest, which only marks a
-	// fingerprint done once Open returns a URL). Treating "already exists" as fatal would fail
-	// every subsequent retry permanently, forcing a human to delete the stray branch by hand.
-	branch := branchName(finding)
-	if _, _, err := client.Git.CreateRef(ctx, repo.Owner, repo.Repo, github.CreateRef{
+func (f *gitHubForge) branchExists(ctx context.Context, branch string) (bool, error) {
+	_, resp, err := f.client.Git.GetRef(ctx, f.repo.Owner, f.repo.Repo, "heads/"+branch)
+	if resp != nil && resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (f *gitHubForge) createBranch(ctx context.Context, branch, base string) error {
+	baseRef, _, err := f.client.Git.GetRef(ctx, f.repo.Owner, f.repo.Repo, "heads/"+base)
+	if err != nil {
+		return fmt.Errorf("getting base ref heads/%s: %w", base, err)
+	}
+	_, _, err = f.client.Git.CreateRef(ctx, f.repo.Owner, f.repo.Repo, github.CreateRef{
 		Ref: "refs/heads/" + branch,
 		SHA: baseRef.GetObject().GetSHA(),
-	}); err != nil && !isRefAlreadyExists(err) {
-		return "", fmt.Errorf("creating branch %s: %w", branch, err)
-	}
+	})
+	return err
+}
 
-	title := prTitle(fix)
-	if _, _, err := client.Repositories.UpdateFile(ctx, repo.Owner, repo.Repo, repo.Path, &github.RepositoryContentFileOptions{
-		Message: new(title),
-		Content: patched,
-		SHA:     content.SHA,
+func (f *gitHubForge) updateFile(ctx context.Context, branch, message, version string, content []byte) error {
+	_, _, err := f.client.Repositories.UpdateFile(ctx, f.repo.Owner, f.repo.Repo, f.repo.Path, &github.RepositoryContentFileOptions{
+		Message: new(message),
+		Content: content,
+		SHA:     new(version),
 		Branch:  new(branch),
-	}); err != nil {
-		return "", fmt.Errorf("updating %s on %s: %w", repo.Path, branch, err)
-	}
+	})
+	return err
+}
 
-	pr, _, err := client.PullRequests.Create(ctx, repo.Owner, repo.Repo, &github.NewPullRequest{
+func (f *gitHubForge) createPullRequest(ctx context.Context, branch, base, title, body string) (string, error) {
+	pr, _, err := f.client.PullRequests.Create(ctx, f.repo.Owner, f.repo.Repo, &github.NewPullRequest{
 		Title: new(title),
 		Head:  new(branch),
 		Base:  new(base),
-		Body:  new(prBody(fix, finding)),
+		Body:  new(body),
 	})
-	if err != nil {
-		return "", fmt.Errorf("creating pull request: %w", err)
-	}
-
-	return pr.GetHTMLURL(), nil
-}
-
-// isRefAlreadyExists reports whether err is GitHub's "Reference already exists" response to
-// creating a ref - the real API returns 422 Unprocessable Entity with exactly that message (not a
-// dedicated error type), so matching on it is the only way to distinguish "this branch is already
-// there" from every other reason CreateRef can fail.
-func isRefAlreadyExists(err error) bool {
-	var ghErr *github.ErrorResponse
-	return errors.As(err, &ghErr) &&
-		ghErr.Response != nil && ghErr.Response.StatusCode == http.StatusUnprocessableEntity &&
-		strings.Contains(strings.ToLower(ghErr.Message), "already exists")
+	return pr.GetHTMLURL(), err
 }
