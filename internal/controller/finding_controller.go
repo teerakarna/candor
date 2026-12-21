@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -114,6 +115,10 @@ func enrichRetryDelay(attempts int32) time.Duration {
 
 // maxConditionMessageBytes keeps an error from a backend from filling a condition message.
 const maxConditionMessageBytes = 1024
+
+// unpatchableRetryInterval is how long to wait before looking again at a GitOps file that could not
+// be patched.
+const unpatchableRetryInterval = 10 * time.Minute
 
 // FindingReconciler reconciles a Finding object: when its content needs enrichment (see
 // internal/signal.NeedsEnrichment - the gate slice 3 built for exactly this), it calls LLM.Enrich
@@ -313,7 +318,10 @@ func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		metrics.EnrichmentSkippedTotal.WithLabelValues("not_needed").Inc()
 	}
 
-	if err := r.tryProposePullRequest(ctx, finding, policy); err != nil {
+	if err := r.tryProposePullRequest(ctx, finding, policy); errors.Is(err, gitops.ErrUnpatchable) {
+		// Nothing here watches the policy or the GitOps file, so look again for a correction.
+		return ctrl.Result{RequeueAfter: unpatchableRetryInterval}, nil
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -664,6 +672,11 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 	if finding.Status.ProposedPullRequestFingerprint == finding.Status.Fingerprint {
 		return nil
 	}
+	// A resolved Finding keeps its hypotheses, and an attempt that was held back would otherwise go
+	// ahead for an issue that is gone. Not marked, so it is attempted if the issue comes back.
+	if finding.Status.VerificationOutcome == signal.VerificationResolved {
+		return nil
+	}
 
 	// Checked before anything else, including before computing a fix or touching either budget:
 	// the panic switch (docs/design.md:189) is meant to be a genuine, immediate full stop, not
@@ -686,7 +699,7 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 	}
 	if ok && !fix.Valid() {
 		logf.FromContext(ctx).Info("no fix: the fix is not a valid image tag bump",
-			"repository", fix.Repository, "currentTag", fix.CurrentTag, "newTag", fix.NewTag)
+			"repository", fix.Repository, "newTag", fix.NewTag)
 		ok = false
 	}
 	if !ok {
@@ -707,47 +720,68 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 	}
 	token := string(tokenBytes)
 
-	allowed, err := signal.CheckPullRequestBudget(ctx, r.Client, policy)
-	if err != nil {
-		return fmt.Errorf("checking pull request budget for SignalPolicy %s/%s: %w", policy.Namespace, policy.Name, err)
-	}
-	if !allowed {
-		metrics.PullRequestsTotal.WithLabelValues("budget_exhausted").Inc()
-		r.Recorder.Eventf(policy, corev1.EventTypeWarning, "PullRequestBudgetExhausted",
-			"ProposePullRequest for %s/%s skipped - pull request budget exhausted (%d/%d this window)",
-			finding.Namespace, finding.Name, policy.Status.PullRequestsOpened, signal.MaxPullRequests(policy))
-		return nil
+	// Called by Open right before its first write, so neither budget is charged when the file needs
+	// no pull request, when one is already open, or when an earlier attempt already paid.
+	spend := func(ctx context.Context) (bool, error) {
+		allowed, err := signal.CheckPullRequestBudget(ctx, r.Client, policy)
+		if err != nil {
+			return false, fmt.Errorf("checking pull request budget for SignalPolicy %s/%s: %w", policy.Namespace, policy.Name, err)
+		}
+		if !allowed {
+			metrics.PullRequestsTotal.WithLabelValues("budget_exhausted").Inc()
+			r.Recorder.Eventf(policy, corev1.EventTypeWarning, "PullRequestBudgetExhausted",
+				"ProposePullRequest for %s/%s skipped - pull request budget exhausted (%d/%d this window)",
+				finding.Namespace, finding.Name, policy.Status.PullRequestsOpened, signal.MaxPullRequests(policy))
+			return false, nil
+		}
+
+		// Checked in addition to, and after, the per-namespace budget above: a namespace can sit
+		// comfortably under its own cap while the cluster-wide ceiling is exhausted by everyone else
+		// combined (docs/design.md:189's "one noisy provider cannot exhaust the whole cluster's
+		// allowance"). Both must allow before a pull request opens.
+		globalAllowed, err := signal.CheckGlobalPullRequestBudget(ctx, r.Client, operatingPolicy)
+		if err != nil {
+			return false, fmt.Errorf("checking global pull request budget: %w", err)
+		}
+		if !globalAllowed {
+			metrics.PullRequestsTotal.WithLabelValues("global_budget_exhausted").Inc()
+			r.Recorder.Eventf(operatingPolicy, corev1.EventTypeWarning, "GlobalPullRequestBudgetExhausted",
+				"ProposePullRequest for %s/%s skipped - cluster-wide pull request budget exhausted",
+				finding.Namespace, finding.Name)
+			return false, nil
+		}
+		return true, nil
 	}
 
-	// Checked in addition to, and after, the per-namespace budget above: a namespace can sit
-	// comfortably under its own cap while the cluster-wide ceiling is exhausted by everyone else
-	// combined (docs/design.md:189's "one noisy provider cannot exhaust the whole cluster's
-	// allowance"). Both must allow before a pull request opens.
-	globalAllowed, err := signal.CheckGlobalPullRequestBudget(ctx, r.Client, operatingPolicy)
-	if err != nil {
-		return fmt.Errorf("checking global pull request budget: %w", err)
-	}
-	if !globalAllowed {
-		metrics.PullRequestsTotal.WithLabelValues("global_budget_exhausted").Inc()
-		r.Recorder.Eventf(operatingPolicy, corev1.EventTypeWarning, "GlobalPullRequestBudgetExhausted",
-			"ProposePullRequest for %s/%s skipped - cluster-wide pull request budget exhausted",
-			finding.Namespace, finding.Name)
+	prURL, created, err := r.GitOps.Open(ctx, token, policy.Spec.GitOpsRepo, fix, finding, spend)
+	switch {
+	case errors.Is(err, gitops.ErrNotAllowed):
 		return nil
-	}
-
-	prURL, err := r.GitOps.Open(ctx, token, policy.Spec.GitOpsRepo, fix, finding)
-	if err != nil {
+	case errors.Is(err, gitops.ErrNothingToPropose):
+		log.Info("no pull request: "+err.Error(), "finding", finding.Name)
+		metrics.PullRequestsTotal.WithLabelValues("no_mechanical_fix").Inc()
+		return r.markPullRequestFingerprintAttempted(ctx, finding)
+	case errors.Is(err, gitops.ErrUnpatchable):
+		metrics.PullRequestsTotal.WithLabelValues("error").Inc()
+		log.Info("no pull request: "+err.Error(), "finding", finding.Name)
+		r.Recorder.Eventf(policy, corev1.EventTypeWarning, "GitOpsFileUnpatchable", "no pull request for %s: %s", finding.Name, err)
+		return err
+	case err != nil:
 		metrics.PullRequestsTotal.WithLabelValues("error").Inc()
 		log.Error(err, "opening pull request", "finding", finding.Name)
 		return fmt.Errorf("opening pull request for Finding %s/%s: %w", finding.Namespace, finding.Name, err)
 	}
-	metrics.PullRequestsTotal.WithLabelValues("success").Inc()
+	if created {
+		metrics.PullRequestsTotal.WithLabelValues("success").Inc()
+	} else {
+		metrics.PullRequestsTotal.WithLabelValues("already_open").Inc()
+	}
 
 	finding.Status.ProposedPullRequestURL = prURL
 	if err := r.markPullRequestFingerprintAttempted(ctx, finding); err != nil {
 		return err
 	}
-	r.Recorder.Eventf(finding, corev1.EventTypeNormal, "PullRequestProposed", "opened %s", prURL)
+	r.Recorder.Eventf(finding, corev1.EventTypeNormal, "PullRequestProposed", "pull request %s", prURL)
 
 	return nil
 }

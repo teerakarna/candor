@@ -9,6 +9,8 @@
 package gitops
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -22,7 +24,8 @@ import (
 type Fix struct {
 	// Repository is the image repository the fix applies to, e.g. "ghcr.io/foo/bar".
 	Repository string
-	// CurrentTag is the tag currently deployed.
+	// CurrentTag is the tag the GitOps file holds. An Opener fills it in from the file, which is
+	// what says what is deployed.
 	CurrentTag string
 	// NewTag is the tag to patch the GitOps repo to.
 	NewTag string
@@ -42,29 +45,43 @@ var (
 	tagPattern        = regexp.MustCompile(`^\w[\w.-]{0,127}$`)
 )
 
-// Valid reports whether f is a tag bump whose parts are all valid image reference parts and whose
-// new tag differs from the current one. The parts go into the pull request title, the commit
-// message and the GitOps values file, where a line break or "fixes #12" would take effect (issue
-// #209), so a fix from any source is checked before it is used.
+// Valid reports whether f's repository and new tag are valid image reference parts. They go into
+// the pull request title, the commit message and the GitOps values file, where a line break or
+// "fixes #12" would take effect (issue #209), so a fix from any source is checked before it is
+// used. The current tag is checked by patchTag, once it has been read from the file.
 func (f Fix) Valid() bool {
 	return len(f.Repository) <= maxRepositoryLength && repositoryPattern.MatchString(f.Repository) &&
-		tagPattern.MatchString(f.CurrentTag) && tagPattern.MatchString(f.NewTag) && f.NewTag != f.CurrentTag
+		tagPattern.MatchString(f.NewTag)
 }
 
 // defaultBaseBranch is what GitHubOpener and GitLabOpener target when GitOpsRepo.BaseBranch is
 // unset - a shared constant so the two backends can't silently drift on the fallback.
 const defaultBaseBranch = "main"
 
-// branchName is the branch both backends create a fix on - fingerprint-suffixed and treated as
-// idempotent (see GitHubOpener.Open's own comment on this branch name for the full reasoning: a
-// retry after an earlier attempt got partway through must proceed past an already-existing branch,
-// not fail permanently).
-func branchName(finding *candorv1alpha1.Finding) string {
-	return fmt.Sprintf("candor/%s-%s", finding.Name, shortFingerprint(finding.Status.Fingerprint))
+// branchName is the branch both backends create a fix on. It is named after the change, not the
+// Finding: several Findings can name the same fixed image, and they share one pull request. The
+// current tag is not part of it, or a tag changed by hand would give a second open pull request.
+func branchName(repo *candorv1alpha1.GitOpsRepo, fix Fix) string {
+	h := sha256.New()
+	for _, field := range []string{baseBranch(repo), repo.Path, repo.YAMLPath, fix.Repository, fix.NewTag} {
+		h.Write([]byte(field))
+		h.Write([]byte{0})
+	}
+	return "candor/bump-" + hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+func baseBranch(repo *candorv1alpha1.GitOpsRepo) string {
+	if repo.BaseBranch == "" {
+		return defaultBaseBranch
+	}
+	return repo.BaseBranch
 }
 
 // prTitle is the pull/merge request title both backends use.
 func prTitle(fix Fix) string {
+	if fix.CurrentTag == "" {
+		return fmt.Sprintf("candor: set %s to %s", fix.Repository, fix.NewTag)
+	}
 	return fmt.Sprintf("candor: bump %s from %s to %s", fix.Repository, fix.CurrentTag, fix.NewTag)
 }
 
@@ -80,7 +97,14 @@ func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 	// or image does not render, and an unclosed fence or emphasis marker cannot swallow the rest
 	// of the description (issue #198).
 	fmt.Fprintf(&b, "Candor detected:\n\n%s\n\n", codeBlock(finding.Spec.Summary))
-	fmt.Fprintf(&b, "Bumps %s from %s to %s.\n", codeSpan(fix.Repository), codeSpan(fix.CurrentTag), codeSpan(fix.NewTag))
+	if fix.CurrentTag == "" {
+		fmt.Fprintf(&b, "Sets %s to %s. The file had no tag.\n", codeSpan(fix.Repository), codeSpan(fix.NewTag))
+	} else {
+		fmt.Fprintf(&b, "Bumps %s from %s to %s.\n", codeSpan(fix.Repository), codeSpan(fix.CurrentTag), codeSpan(fix.NewTag))
+	}
+	if _, known := compareTags(fix.CurrentTag, fix.NewTag); !known {
+		b.WriteString("\nCandor cannot tell from these tags which one is newer. Check that this is not a downgrade.\n")
+	}
 
 	if len(finding.Status.Hypotheses) > 0 {
 		b.WriteString("\nRanked hypotheses:\n")

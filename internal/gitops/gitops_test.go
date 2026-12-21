@@ -22,7 +22,7 @@ func testFinding(refName string) *candorv1alpha1.Finding {
 }
 
 func TestPrBody_IncludesVerificationNoticeAndTraceability(t *testing.T) {
-	fix := Fix{Repository: "ghcr.io/foo/bar", CurrentTag: "v1.0.0", NewTag: "v1.0.1"}
+	fix := Fix{Repository: "ghcr.io/foo/bar", CurrentTag: testCurrentTag, NewTag: "v1.0.1"}
 	finding := testFinding(testRefName)
 	finding.Spec.Summary = "CVE-2024-XXXXX in libfoo"
 	finding.Status.Fingerprint = "abcdef0123456789abcdef0123456789"
@@ -50,7 +50,7 @@ func TestPrBody_IncludesVerificationNoticeAndTraceability(t *testing.T) {
 }
 
 func TestPrBody_NoFingerprint_FallsBackCleanly(t *testing.T) {
-	fix := Fix{Repository: "ghcr.io/foo/bar", CurrentTag: "v1.0.0", NewTag: "v1.0.1"}
+	fix := Fix{Repository: "ghcr.io/foo/bar", CurrentTag: testCurrentTag, NewTag: "v1.0.1"}
 	finding := testFinding(testRefName)
 
 	body := prBody(fix, finding)
@@ -214,12 +214,10 @@ func TestFix_Valid_RejectsValuesThatAreNotImageReferenceParts(t *testing.T) {
 		"list of new tags":               {repo, tag, "1.2.3, 2.0.0"},
 		"mention in new tag":             {repo, tag, "@someone"},
 		"tag over 128 characters":        {repo, tag, strings.Repeat("1", 129)},
-		"closing keyword in current tag": {repo, "v1 closes #3", fixed},
 		"line break in repository":       {"foo/bar\nfixes #12", tag, fixed},
 		"space in repository":            {"foo/bar fixes", tag, fixed},
 		"tag inside repository":          {"foo/bar:latest", tag, fixed},
 		"repository over 255 characters": {"foo/" + strings.Repeat("a", 252), tag, fixed},
-		"new tag same as current":        {repo, tag, tag},
 		"empty":                          {},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -244,5 +242,14 @@ func TestFix_Valid_AcceptsValidImageReferenceParts(t *testing.T) {
 				t.Fatal("expected Valid() true")
 			}
 		})
+	}
+}
+
+func TestPrBody_SaysWhenTheOrderIsUnknown(t *testing.T) {
+	for newTag, want := range map[string]bool{testNewTag: false, "latest": true} {
+		body := prBody(Fix{Repository: testRepository, CurrentTag: testCurrentTag, NewTag: newTag}, testFinding(testRefName))
+		if got := strings.Contains(body, "not a downgrade"); got != want {
+			t.Errorf("new tag %q: warning = %v, want %v", newTag, got, want)
+		}
 	}
 }

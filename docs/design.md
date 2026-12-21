@@ -343,8 +343,9 @@ budget explicitly, or it is not a solution.
    (`FindingReconciler.ComputeFix`), regardless of what the LLM recommends; no such fix, no PR. It
    first used the `fixedVersion` every vulnerability in a Trivy `VulnerabilityReport` agreed on,
    but that is a package version inside the image, not an image tag, so no fix source is wired
-   until one that names a fixed image exists (#223). Branch/commit/PR creation is idempotent
-   (`internal/gitops.GitHubOpener`, treats GitHub's "already exists" as success, not an error).
+   until one that names a fixed image exists (#223). An attempt that fails halfway is
+   continued, Findings that need the same change share one pull request, and only a new pull request
+   is charged to the budgets (`internal/gitops`, `propose`).
    Shipped with all three brakes this rule requires in the same change: a per-namespace cap that
    degrades to `Notify` on exhaustion, a cluster-wide cap via the new cluster-scoped
    `OperatingPolicy` CRD that - unlike every other budget in Candor - fails *closed* when no

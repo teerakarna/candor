@@ -31,22 +31,22 @@ type MultiOpener struct {
 	GitLab Opener
 }
 
-func (m *MultiOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding) (string, error) {
+func (m *MultiOpener) Open(ctx context.Context, token string, repo *candorv1alpha1.GitOpsRepo, fix Fix, finding *candorv1alpha1.Finding, spend Spend) (string, bool, error) {
 	switch repo.Provider {
 	case "", candorv1alpha1.GitOpsProviderGitHub:
 		if m.GitHub == nil {
-			return "", fmt.Errorf("MultiOpener has no GitHub backend configured for provider %q", repo.Provider)
+			return "", false, fmt.Errorf("MultiOpener has no GitHub backend configured for provider %q", repo.Provider)
 		}
-		return m.GitHub.Open(ctx, token, repo, fix, finding)
+		return m.GitHub.Open(ctx, token, repo, fix, finding, spend)
 	case candorv1alpha1.GitOpsProviderGitLab:
 		if m.GitLab == nil {
-			return "", fmt.Errorf("MultiOpener has no GitLab backend configured for provider %q", repo.Provider)
+			return "", false, fmt.Errorf("MultiOpener has no GitLab backend configured for provider %q", repo.Provider)
 		}
-		return m.GitLab.Open(ctx, token, repo, fix, finding)
+		return m.GitLab.Open(ctx, token, repo, fix, finding, spend)
 	default:
 		// Unreachable through the API server (Provider is a closed CRD enum), but a plain Go
 		// struct in a test or a future caller isn't bound by that - failing loudly here is safer
 		// than silently falling back to GitHub for an unrecognised value.
-		return "", fmt.Errorf("unknown GitOpsRepo provider %q", repo.Provider)
+		return "", false, fmt.Errorf("unknown GitOpsRepo provider %q", repo.Provider)
 	}
 }
