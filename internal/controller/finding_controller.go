@@ -34,9 +34,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
@@ -118,8 +120,8 @@ func enrichRetryDelay(attempts int32) time.Duration {
 // maxConditionMessageBytes keeps an error from a backend from filling a condition message.
 const maxConditionMessageBytes = 1024
 
-// unpatchableRetryInterval is how long to wait before looking again at a pull request that the
-// policy or the GitOps file stands in the way of.
+// unpatchableRetryInterval is how long to wait before looking again at a GitOps file that could not
+// be patched.
 const unpatchableRetryInterval = 10 * time.Minute
 
 // FindingReconciler reconciles a Finding object: when its content needs enrichment (see
@@ -324,8 +326,8 @@ func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	err = r.tryProposePullRequest(ctx, finding, policy)
-	if errors.Is(err, gitops.ErrUnpatchable) || errors.Is(err, gitops.ErrOtherRepository) {
-		// Nothing here watches the policy or the GitOps file, so look again for a correction.
+	if errors.Is(err, gitops.ErrUnpatchable) {
+		// Nothing here watches the GitOps file, so look again for a correction.
 		return ctrl.Result{RequeueAfter: unpatchableRetryInterval}, nil
 	}
 	if err != nil {
@@ -732,14 +734,15 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 
 	fix, ok, err := r.ComputeFix(ctx, r.Client, finding, policy.Spec.GitOpsRepo)
 	// Neither of these marks the fingerprint: the first settles by itself, the second may be a
-	// mistake in the policy, and correcting it must bring the pull request back.
+	// mistake in the policy, and correcting it must bring the pull request back. The watch on
+	// SignalPolicy does that, so there is no need to look again on a timer.
 	if errors.Is(err, gitops.ErrStaleFinding) {
 		return nil
 	}
 	if errors.Is(err, gitops.ErrOtherRepository) {
 		log.Info("no pull request: "+err.Error(), "finding", finding.Name)
 		r.Recorder.Eventf(finding, corev1.EventTypeWarning, "FixedImageRepositoryMismatch", "no pull request: %s", err)
-		return err
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("computing fix for Finding %s/%s: %w", finding.Namespace, finding.Name, err)
@@ -946,6 +949,9 @@ func (r *FindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&candorv1alpha1.Finding{}).
 		Watches(&candorv1alpha1.Suppression{}, handler.EnqueueRequestsFromMapFunc(r.findingsForSuppression)).
+		// Only for a changed spec: this controller writes each budget it charges to the policy's status.
+		Watches(&candorv1alpha1.SignalPolicy{}, handler.EnqueueRequestsFromMapFunc(r.findingsForPolicy),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Named("finding").
 		Complete(r)
 }
@@ -973,6 +979,27 @@ func (r *FindingReconciler) findingsForSuppression(ctx context.Context, obj clie
 				Namespace: f.Namespace, Name: f.Name,
 			})
 		}
+	}
+	return requests
+}
+
+// findingsForPolicy maps a SignalPolicy event to the Findings in its namespace that still want a pull
+// request, so that correcting gitOpsRepo opens it without waiting for the next Finding event.
+func (r *FindingReconciler) findingsForPolicy(ctx context.Context, obj client.Object) []reconcile.Request {
+	findings := &candorv1alpha1.FindingList{}
+	if err := r.List(ctx, findings, client.InNamespace(obj.GetNamespace())); err != nil {
+		logf.FromContext(ctx).Error(err, "listing Findings for SignalPolicy watch", "policy", obj.GetName())
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range findings.Items {
+		f := &findings.Items[i]
+		if len(f.Status.Hypotheses) == 0 || f.Status.Hypotheses[0].RecommendedAction != candorv1alpha1.ActionProposePullRequest ||
+			f.Status.ProposedPullRequestFingerprint == f.Status.Fingerprint {
+			continue
+		}
+		requests = append(requests, reconcile.Request{Namespace: f.Namespace, Name: f.Name})
 	}
 	return requests
 }

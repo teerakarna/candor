@@ -4,8 +4,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
+	"github.com/teerakarna/candor/internal/llm"
 	"github.com/teerakarna/candor/internal/signal"
 )
 
@@ -312,5 +314,27 @@ func TestComputeFix(t *testing.T) {
 				t.Errorf("ComputeFix() = %+v", fix)
 			}
 		})
+	}
+}
+
+// Past the forge's limits the pull request is refused after the budget is spent, on every retry.
+func TestPrTitleAndBody_FitTheForgeLimits(t *testing.T) {
+	fix := Fix{Repository: strings.Repeat("r", maxRepositoryLength), CurrentTag: strings.Repeat("1", 128), NewTag: strings.Repeat("2", 128)}
+	if got := len(prTitle(fix)); got > maxTitleBytes {
+		t.Errorf("title is %d bytes, want at most %d", got, maxTitleBytes)
+	}
+	// Each of these grows in codeBlock: a leading slash gets a backslash, backticks a longer fence.
+	for _, text := range []string{"/\n", "`", "\u00e9"} {
+		long := strings.Repeat(text, 1<<20)
+		finding := testFindingForPR()
+		finding.Spec.Summary = long
+		finding.Status.Hypotheses = nil
+		for range llm.MaxHypotheses {
+			finding.Status.Hypotheses = append(finding.Status.Hypotheses, candorv1alpha1.Hypothesis{Cause: long, Rationale: long})
+		}
+		body := prBody(fix, finding)
+		if len(body) > 65536 || !utf8.ValidString(body) {
+			t.Errorf("body for %q is %d bytes, valid UTF-8 %v", text, len(body), utf8.ValidString(body))
+		}
 	}
 }

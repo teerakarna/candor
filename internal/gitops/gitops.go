@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -138,12 +139,35 @@ func baseBranch(repo *candorv1alpha1.GitOpsRepo) string {
 	return repo.BaseBranch
 }
 
+// The forges refuse a title over 255 characters (GitLab; GitHub allows 256) and GitHub a description
+// over 65,536. By then the budgets are charged and the branch exists, and every retry fails the same
+// way, so the parts without a small limit of their own are cut to fit.
+const (
+	maxTitleBytes      = 255
+	maxSummaryBytes    = 16 << 10
+	maxHypothesisBytes = 4 << 10
+)
+
+// truncate cuts s to at most limit bytes, on a character boundary, and marks the cut.
+func truncate(s string, limit int) string {
+	const mark = "..."
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit - len(mark)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + mark
+}
+
 // prTitle is the pull/merge request title both backends use.
 func prTitle(fix Fix) string {
+	title := fmt.Sprintf("candor: bump %s from %s to %s", fix.Repository, fix.CurrentTag, fix.NewTag)
 	if fix.CurrentTag == "" {
-		return fmt.Sprintf("candor: set %s to %s", fix.Repository, fix.NewTag)
+		title = fmt.Sprintf("candor: set %s to %s", fix.Repository, fix.NewTag)
 	}
-	return fmt.Sprintf("candor: bump %s from %s to %s", fix.Repository, fix.CurrentTag, fix.NewTag)
+	return truncate(title, maxTitleBytes)
 }
 
 // prBody renders the finding as the pull/merge request description both backends use - "the pull
@@ -157,7 +181,7 @@ func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 	// written as markdown: it goes in code blocks and code spans, where an @mention notifies
 	// nobody, a link or image does not render, and an unclosed fence or emphasis marker cannot
 	// swallow the rest of the description (issue #198).
-	fmt.Fprintf(&b, "Candor detected:\n\n%s\n\n", codeBlock(finding.Spec.Summary))
+	fmt.Fprintf(&b, "Candor detected:\n\n%s\n\n", codeBlock(truncate(finding.Spec.Summary, maxSummaryBytes)))
 	if fix.CurrentTag == "" {
 		fmt.Fprintf(&b, "Sets %s to %s. The file had no tag.\n", codeSpan(fix.Repository), codeSpan(fix.NewTag))
 	} else {
@@ -171,7 +195,7 @@ func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 		b.WriteString("\nRanked hypotheses:\n")
 		for i, h := range finding.Status.Hypotheses {
 			fmt.Fprintf(&b, "\n%d. %d%% confidence\n\n%s\n", i+1, h.Confidence,
-				codeBlock("Cause: "+h.Cause+"\nRationale: "+h.Rationale))
+				codeBlock(truncate("Cause: "+h.Cause+"\nRationale: "+h.Rationale, maxHypothesisBytes)))
 		}
 	}
 

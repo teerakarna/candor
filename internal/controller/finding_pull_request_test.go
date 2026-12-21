@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -765,12 +764,11 @@ func TestFindingReconciler_ProposePullRequest_Unpatchable_WarnsAndStaysOpen(t *t
 }
 
 func TestFindingReconciler_ProposePullRequest_HeldBack_LeavesFingerprintUnmarked(t *testing.T) {
-	const otherImage = "policy names another image"
 	for name, change := range map[string]func(*candorv1alpha1.Finding, *candorv1alpha1.SignalPolicy){
 		"resolved": func(f *candorv1alpha1.Finding, _ *candorv1alpha1.SignalPolicy) {
 			f.Status.VerificationOutcome = signal.VerificationResolved
 		},
-		otherImage: func(_ *candorv1alpha1.Finding, p *candorv1alpha1.SignalPolicy) {
+		"policy names another image": func(_ *candorv1alpha1.Finding, p *candorv1alpha1.SignalPolicy) {
 			p.Spec.GitOpsRepo.ImageRepository = "ghcr.io/foo/typo"
 		},
 		"spec newer than fingerprint": func(f *candorv1alpha1.Finding, _ *candorv1alpha1.SignalPolicy) {
@@ -787,14 +785,9 @@ func TestFindingReconciler_ProposePullRequest_HeldBack_LeavesFingerprintUnmarked
 
 			opener := &fakeOpener{url: testPRURL}
 			r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
-			// Only a mistake in the policy needs another look; the other two bring their own event.
-			var wantRequeue time.Duration
-			if name == otherImage {
-				wantRequeue = unpatchableRetryInterval
-			}
 			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)})
-			if err != nil || res.RequeueAfter != wantRequeue {
-				t.Fatalf("Reconcile() = %+v, %v, want RequeueAfter %v", res, err, wantRequeue)
+			if err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("Reconcile() = %+v, %v, want it to wait for an event", res, err)
 			}
 			got := &candorv1alpha1.Finding{}
 			if err := c.Get(t.Context(), namespacedName(finding), got); err != nil {
@@ -804,5 +797,25 @@ func TestFindingReconciler_ProposePullRequest_HeldBack_LeavesFingerprintUnmarked
 				t.Errorf("Opener calls = %d, marked %q, want no call and no mark", opener.calls.Load(), got.Status.ProposedPullRequestFingerprint)
 			}
 		})
+	}
+}
+
+// A corrected policy brings back exactly the Findings whose pull request is still open to attempt.
+func TestFindingReconciler_FindingsForPolicy(t *testing.T) {
+	waiting := webhookFinding(testPolicyName)
+	waiting.Name = "waiting"
+	done := webhookFinding(testPolicyName)
+	done.Name = "done"
+	done.Status.ProposedPullRequestFingerprint = done.Status.Fingerprint
+	notify := webhookFinding(testPolicyName)
+	notify.Name = "notify"
+	notify.Status.Hypotheses[0].RecommendedAction = candorv1alpha1.ActionNotify
+	elsewhere := webhookFinding(testPolicyName)
+	elsewhere.Name, elsewhere.Namespace = "elsewhere", "another-namespace"
+
+	c := fake.NewClientBuilder().WithScheme(pullRequestScheme(t)).WithObjects(waiting, done, notify, elsewhere).Build()
+	got := (&FindingReconciler{Client: c}).findingsForPolicy(t.Context(), webhookPolicy(testPolicyName, "gitops"))
+	if len(got) != 1 || got[0].NamespacedName != namespacedName(waiting) {
+		t.Errorf("requests = %v, want only %v", got, namespacedName(waiting))
 	}
 }

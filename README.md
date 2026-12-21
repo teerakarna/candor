@@ -135,6 +135,10 @@ Matching is exact by construction: if the underlying signal's content actually c
 fingerprint changes too, the Suppression no longer matches, and the Finding resurfaces on its own
 - there's nothing to remember to delete or update.
 
+A webhook payload's `fixedImage` is part of that content. A sender that names a new image on every
+rebuild gives the Finding a new fingerprint each time, so a Suppression on it lasts only until the
+next one.
+
 ### Webhook notifications and digests
 
 Set `spec.webhook.url` on a `SignalPolicy` to get a JSON POST on every Finding created, resolved,
