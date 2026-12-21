@@ -535,14 +535,13 @@ func TestFindingReconciler_ProposePullRequest_GlobalBudgetBlocksEvenWithNamespac
 		t.Fatal("expected a GlobalPullRequestBudgetExhausted event, got none")
 	}
 
-	// The second namespace's own budget shows the attempt was counted locally too, even though
-	// the pull request never actually opened - its own budget was never the constraint.
+	// No pull request opened, so the second namespace gets its own budget back.
 	gotPolicy2 := &candorv1alpha1.SignalPolicy{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: secondNamespace, Name: testPolicyName}, gotPolicy2); err != nil {
 		t.Fatal(err)
 	}
-	if gotPolicy2.Status.PullRequestsOpened != 1 {
-		t.Errorf("second namespace's PullRequestsOpened = %d, want 1", gotPolicy2.Status.PullRequestsOpened)
+	if gotPolicy2.Status.PullRequestsOpened != 0 {
+		t.Errorf("second namespace's PullRequestsOpened = %d, want 0", gotPolicy2.Status.PullRequestsOpened)
 	}
 }
 
@@ -817,5 +816,30 @@ func TestFindingReconciler_FindingsForPolicy(t *testing.T) {
 	got := (&FindingReconciler{Client: c}).findingsForPolicy(t.Context(), webhookPolicy(testPolicyName, "gitops"))
 	if len(got) != 1 || got[0].NamespacedName != namespacedName(waiting) {
 		t.Errorf("requests = %v, want only %v", got, namespacedName(waiting))
+	}
+}
+
+// Attempts the cluster-wide budget refuses must not use up the namespace's own.
+func TestFindingReconciler_ProposePullRequest_GlobalBudgetRefusal_RefundsTheNamespace(t *testing.T) {
+	scheme := pullRequestScheme(t)
+	finding, policy := webhookFinding(testPolicyName), webhookPolicy(testPolicyName, "gitops")
+	global := permissiveOperatingPolicy()
+	global.Spec.PullRequestRateLimit.MaxPullRequests = 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(finding, policy, gitHubTokenSecret(), global).
+		WithStatusSubresource(&candorv1alpha1.Finding{}, &candorv1alpha1.SignalPolicy{}, &candorv1alpha1.OperatingPolicy{}).Build()
+
+	opener := &fakeOpener{url: testPRURL}
+	r := &FindingReconciler{Client: c, Scheme: scheme, LLM: &countingLLM{resp: llm.Response{}}, GitOps: opener, ComputeFix: gitops.ComputeFix, Recorder: record.NewFakeRecorder(10)}
+	for range 3 {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: namespacedName(finding)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := &candorv1alpha1.SignalPolicy{}
+	if err := c.Get(t.Context(), client.ObjectKeyFromObject(policy), got); err != nil {
+		t.Fatal(err)
+	}
+	if opener.calls.Load() != 0 || got.Status.PullRequestsOpened != 0 {
+		t.Errorf("Opener calls = %d, PullRequestsOpened = %d, want 0 and 0", opener.calls.Load(), got.Status.PullRequestsOpened)
 	}
 }

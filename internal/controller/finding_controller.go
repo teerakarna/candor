@@ -798,7 +798,7 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 			r.Recorder.Eventf(operatingPolicy, corev1.EventTypeWarning, "GlobalPullRequestBudgetExhausted",
 				"ProposePullRequest for %s/%s skipped - cluster-wide pull request budget exhausted",
 				finding.Namespace, finding.Name)
-			return false, nil
+			return false, signal.RefundPullRequestBudget(ctx, r.Client, policy)
 		}
 		return true, nil
 	}
