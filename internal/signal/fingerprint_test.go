@@ -25,6 +25,7 @@ func TestFingerprint_ChangesWithContent(t *testing.T) {
 		"severity changed": withSeverity(base, SeverityHigh),
 		"summary changed":  withSummary(base, "5 critical vulns"),
 		"name changed":     withName(base, "other-workload"),
+		"fixed image set":  withFixedImage(base, "ghcr.io/foo/api:1.4.2"),
 	}
 	for name, sig := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -72,3 +73,15 @@ func TestNeedsEnrichment(t *testing.T) {
 func withSeverity(s Signal, severity string) Signal { s.Severity = severity; return s }
 func withSummary(s Signal, summary string) Signal   { s.Summary = summary; return s }
 func withName(s Signal, name string) Signal         { s.Name = name; return s }
+
+func withFixedImage(s Signal, image string) Signal { s.FixedImage = image; return s }
+
+// A changed fingerprint for signals without a fixed image would enrich every existing Finding
+// again on upgrade, so the value itself is pinned.
+func TestFingerprint_WithoutFixedImage_IsStable(t *testing.T) {
+	sig := Signal{Provider: "trivy", Namespace: "ns", Kind: "Deployment", Name: "api", Severity: SeverityHigh, Summary: "s"}
+	const want = "cab92d70c7c706553316ed01c80f071a2bd42b8d72b175e57bee01eac7295299"
+	if got := Fingerprint(sig); got != want {
+		t.Errorf("Fingerprint() = %q, want %q", got, want)
+	}
+}

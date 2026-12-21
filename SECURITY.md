@@ -23,7 +23,9 @@ LLM prompts. The main areas of security interest are:
   to escape through. Action-taking (`ProposePullRequest`, shipped in `v0.1.0`) keeps the same
   constraint: the model's recommended action is read from the fixed catalog on `Hypothesis`, never
   executed directly, and a pull request only opens once the fix is independently, mechanically
-  re-derived from the raw signal (`FindingReconciler.ComputeFix`, which has no source today, see #216).
+  re-derived from the raw signal (`FindingReconciler.ComputeFix`): the tag is the one a signed
+  webhook delivery named, for the image the policy names, in the repo of the policy whose secret
+  signed it.
   The model's own output never authorizes a write on its own.
 - **RBAC scope creep**: the operator's ServiceAccount is read-only by default; any change that
   grants it broader permissions is a security-relevant change, not a routine one.

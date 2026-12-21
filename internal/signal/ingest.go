@@ -130,8 +130,9 @@ func Ingest(ctx context.Context, c client.Client, scheme *runtime.Scheme, sig Si
 				RefKind:  sig.RefKind,
 				RefName:  sig.RefName,
 			},
-			Severity: sig.Severity,
-			Summary:  sig.Summary,
+			Severity:   sig.Severity,
+			Summary:    sig.Summary,
+			FixedImage: sig.FixedImage,
 		}
 		if owner != nil {
 			return controllerutil.SetOwnerReference(owner, finding, scheme)

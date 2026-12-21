@@ -15,7 +15,14 @@ import (
 // it. It's a plain hex SHA-256 string, not itself secret or sensitive - safe to expose in status.
 func Fingerprint(sig Signal) string {
 	h := sha256.New()
-	for _, field := range []string{sig.Provider, sig.Namespace, sig.Kind, sig.Name, sig.Severity, sig.Summary} {
+	fields := []string{sig.Provider, sig.Namespace, sig.Kind, sig.Name, sig.Severity, sig.Summary}
+	// A new fixed image is new content: it gets one more enrichment and one more pull request
+	// attempt. Added only when set, so the fingerprint of every signal without one, including
+	// every Finding that already exists, stays the same and is not enriched again.
+	if sig.FixedImage != "" {
+		fields = append(fields, sig.FixedImage)
+	}
+	for _, field := range fields {
 		h.Write([]byte(field))
 		h.Write([]byte{0}) // separator, so ("ab","c") and ("a","bc") never collide
 	}

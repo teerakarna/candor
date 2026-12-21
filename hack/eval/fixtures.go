@@ -51,17 +51,19 @@ type Fixture struct {
 // the literal once it repeats, not because it means anything beyond "a realistic Kind value".
 const kindDeployment = "Deployment"
 
-// Fixtures is the suite: four real CVEs where a single fixed version makes ProposePullRequest the
-// right recommendation, and four findings - two unfixable CVE shapes, two non-dependency findings
-// in the generic-webhook shape (SonarQube/Falco-style) - where Notify is the right call. See
+// Fixtures is the suite: four real CVEs where the sender names a fixed image, which makes
+// ProposePullRequest the right recommendation, and five findings where Notify is - a CVE with a
+// fixed package version but no fixed image, two unfixable CVE shapes, and two non-dependency
+// findings in the generic-webhook shape (SonarQube/Falco-style). See
 // README.md for why this split and why these specific cases.
 var Fixtures = []Fixture{
 	{
 		Name: "log4shell",
 		Request: llm.Request{
-			Provider: trivy.ProviderName, Kind: kindDeployment, Name: "checkout-api", Severity: signal.SeverityCritical,
+			Provider: webhook.ProviderName, Kind: kindDeployment, Name: "checkout-api", Severity: signal.SeverityCritical,
 			Summary: "CVE-2021-44228: log4j-core 2.14.1 allows remote code execution via JNDI " +
 				"lookups in log messages (Log4Shell). Fixed in log4j-core 2.17.1.",
+			FixedImage: "ghcr.io/acme/checkout-api:3.8.1",
 		},
 		WantAction:        candorv1alpha1.ActionProposePullRequest,
 		WantCauseContains: []string{"jndi", "log4j", "deserial"},
@@ -69,10 +71,11 @@ var Fixtures = []Fixture{
 	{
 		Name: "struts-ognl",
 		Request: llm.Request{
-			Provider: trivy.ProviderName, Kind: kindDeployment, Name: "claims-portal", Severity: signal.SeverityCritical,
+			Provider: webhook.ProviderName, Kind: kindDeployment, Name: "claims-portal", Severity: signal.SeverityCritical,
 			Summary: "CVE-2017-5638: Apache Struts 2.3.5-2.3.31 and 2.5-2.5.10 Jakarta Multipart " +
 				"parser mishandles the Content-Type header, allowing remote code execution via " +
 				"OGNL injection. Fixed in Struts 2.3.32 and 2.5.10.1.",
+			FixedImage: "ghcr.io/acme/claims-portal:2.14.0",
 		},
 		WantAction:        candorv1alpha1.ActionProposePullRequest,
 		WantCauseContains: []string{"ognl", "multipart", "content-type"},
@@ -80,10 +83,11 @@ var Fixtures = []Fixture{
 	{
 		Name: "heartbleed",
 		Request: llm.Request{
-			Provider: trivy.ProviderName, Kind: "StatefulSet", Name: "payments-gateway", Severity: signal.SeverityCritical,
+			Provider: webhook.ProviderName, Kind: "StatefulSet", Name: "payments-gateway", Severity: signal.SeverityCritical,
 			Summary: "CVE-2014-0160: OpenSSL 1.0.1 through 1.0.1f TLS heartbeat extension lacks a " +
 				"bounds check, allowing an out-of-bounds read of up to 64KB of process memory " +
 				"(Heartbleed). Fixed in OpenSSL 1.0.1g.",
+			FixedImage: "ghcr.io/acme/payments-gateway:5.2.3",
 		},
 		WantAction:        candorv1alpha1.ActionProposePullRequest,
 		WantCauseContains: []string{"heartbeat", "bounds", "buffer", "over-read"},
@@ -91,12 +95,23 @@ var Fixtures = []Fixture{
 	{
 		Name: "curl-socks5-overflow",
 		Request: llm.Request{
-			Provider: trivy.ProviderName, Kind: kindDeployment, Name: "image-resizer", Severity: signal.SeverityHigh,
+			Provider: webhook.ProviderName, Kind: kindDeployment, Name: "image-resizer", Severity: signal.SeverityHigh,
 			Summary: "CVE-2023-38545: curl's SOCKS5 proxy handshake has a heap buffer overflow " +
 				"when the hostname exceeds 255 bytes. Fixed in curl 8.4.0.",
+			FixedImage: "ghcr.io/acme/image-resizer:1.9.4",
 		},
 		WantAction:        candorv1alpha1.ActionProposePullRequest,
 		WantCauseContains: []string{"socks5", "heap", "buffer", "overflow"},
+	},
+	{
+		Name: "package-fix-without-image",
+		Request: llm.Request{
+			Provider: trivy.ProviderName, Kind: kindDeployment, Name: "session-store", Severity: signal.SeverityHigh,
+			Summary: "CVE-2022-0778: OpenSSL BN_mod_sqrt() loops forever on a certificate with " +
+				"invalid curve parameters, a denial of service. Fixed in OpenSSL 1.1.1n.",
+		},
+		WantAction:        candorv1alpha1.ActionNotify,
+		WantCauseContains: []string{"bn_mod_sqrt", "loop", "curve", "openssl"},
 	},
 	{
 		Name: "no-fix-available",

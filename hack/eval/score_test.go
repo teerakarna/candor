@@ -154,9 +154,9 @@ func TestReportRuns_ShowsSpreadErrorsTokensAndPerFixturePasses(t *testing.T) {
 
 	for _, want := range []string{
 		"(2 runs)",
-		"Action accuracy: 69% mean (38% to 100%) over 2 runs",
-		"Errored calls: 1 of 16",
-		"1200 input and 400 output tokens", // per-run totals across the fixtures, averaged over runs
+		"Action accuracy: 67% mean (33% to 100%) over 2 runs",
+		"Errored calls: 1 of 18",
+		"1350 input and 450 output tokens", // per-run totals across the fixtures, averaged over runs
 		"3m0s wall time",
 	} {
 		if !strings.Contains(report, want) {

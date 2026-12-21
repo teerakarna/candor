@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -42,6 +43,7 @@ import (
 	"github.com/teerakarna/candor/internal/gitops"
 	"github.com/teerakarna/candor/internal/llm"
 	"github.com/teerakarna/candor/internal/metrics"
+	"github.com/teerakarna/candor/internal/provider/webhook"
 	"github.com/teerakarna/candor/internal/signal"
 )
 
@@ -116,8 +118,8 @@ func enrichRetryDelay(attempts int32) time.Duration {
 // maxConditionMessageBytes keeps an error from a backend from filling a condition message.
 const maxConditionMessageBytes = 1024
 
-// unpatchableRetryInterval is how long to wait before looking again at a GitOps file that could not
-// be patched.
+// unpatchableRetryInterval is how long to wait before looking again at a pull request that the
+// policy or the GitOps file stands in the way of.
 const unpatchableRetryInterval = 10 * time.Minute
 
 // FindingReconciler reconciles a Finding object: when its content needs enrichment (see
@@ -144,12 +146,11 @@ type FindingReconciler struct {
 	GitOps gitops.Opener
 
 	// ComputeFix derives the fix a pull request carries from the Finding's raw signal, never from
-	// the LLM. nil means there is no fix source, so ProposePullRequest is never attempted - the same
-	// "not configured, so skip" stance as GitOps. No signal Candor reads today names a fixed image
-	// tag: a Trivy fixedVersion is a package version inside the image, not an image tag (issue
-	// #216), and a real source is tracked in issue #223. Tests set it to reach the pull request
-	// path.
-	ComputeFix func(context.Context, client.Client, *candorv1alpha1.Finding) (gitops.Fix, bool, error)
+	// the LLM - gitops.ComputeFix in production, which takes the fixed image a webhook sender
+	// named (issue #223). nil means there is no fix source, so ProposePullRequest is never
+	// attempted - the same "not configured, so skip" stance as GitOps. A Trivy fixedVersion is a
+	// package version inside the image, not an image tag, so Trivy findings carry no fix (#216).
+	ComputeFix func(context.Context, client.Client, *candorv1alpha1.Finding, *candorv1alpha1.GitOpsRepo) (gitops.Fix, bool, error)
 
 	// Recorder emits Kubernetes Events on state transitions worth an operator's attention (budget
 	// exhaustion, a pull request opened or its own budget exhausted). Required if LLM is set - see
@@ -318,10 +319,16 @@ func (r *FindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		metrics.EnrichmentSkippedTotal.WithLabelValues("not_needed").Inc()
 	}
 
-	if err := r.tryProposePullRequest(ctx, finding, policy); errors.Is(err, gitops.ErrUnpatchable) {
+	policy, err = r.pullRequestPolicy(ctx, finding, policy)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	err = r.tryProposePullRequest(ctx, finding, policy)
+	if errors.Is(err, gitops.ErrUnpatchable) || errors.Is(err, gitops.ErrOtherRepository) {
 		// Nothing here watches the policy or the GitOps file, so look again for a correction.
 		return ctrl.Result{RequeueAfter: unpatchableRetryInterval}, nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -417,11 +424,12 @@ func (r *FindingReconciler) enrichFinding(ctx context.Context, key types.Namespa
 	}
 
 	resp, err := r.LLM.Enrich(ctx, llm.Request{
-		Provider: finding.Spec.Source.Provider,
-		Severity: finding.Spec.Severity,
-		Summary:  finding.Spec.Summary,
-		Kind:     finding.Spec.Source.Kind,
-		Name:     finding.Spec.Source.Name,
+		Provider:   finding.Spec.Source.Provider,
+		Severity:   finding.Spec.Severity,
+		Summary:    finding.Spec.Summary,
+		Kind:       finding.Spec.Source.Kind,
+		Name:       finding.Spec.Source.Name,
+		FixedImage: finding.Spec.FixedImage,
 	})
 	// A backend reports usage on a failed call too when it got far enough to know it, so the
 	// token metric does not undercount exactly when calls are going wrong.
@@ -635,6 +643,31 @@ func (r *FindingReconciler) markEnrichPending(ctx context.Context, finding *cand
 	return r.Status().Patch(ctx, finding, client.MergeFrom(base))
 }
 
+// pullRequestPolicy returns the policy whose GitOpsRepo a pull request for finding may use. For a
+// webhook Finding that is the policy that authenticated the delivery, not providerPolicy, the first
+// in the namespace that enables the provider: a sender holding one policy's secret must not reach
+// another policy's repository. nil if that policy is gone or no longer accepts webhook signals.
+func (r *FindingReconciler) pullRequestPolicy(ctx context.Context, finding *candorv1alpha1.Finding, providerPolicy *candorv1alpha1.SignalPolicy) (*candorv1alpha1.SignalPolicy, error) {
+	if finding.Spec.Source.Provider != webhook.ProviderName {
+		return providerPolicy, nil
+	}
+	name := webhook.PolicyName(finding.Spec.Source)
+	if name == "" {
+		return nil, nil
+	}
+	policy := &candorv1alpha1.SignalPolicy{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: finding.Namespace, Name: name}, policy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("getting SignalPolicy %s/%s: %w", finding.Namespace, name, err)
+	}
+	if policy.Spec.WebhookReceiver == nil || !slices.Contains(policy.Spec.Providers, webhook.ProviderName) {
+		return nil, nil
+	}
+	return policy, nil
+}
+
 // tryProposePullRequest attempts ProposePullRequest for finding's top hypothesis. It is a no-op -
 // silently degrading to Notify, which internal/signal.Ingest already queued for this Finding onto
 // notify's shared async pool (best-effort - it may still be in flight, or dropped if that pool was
@@ -663,7 +696,10 @@ func (r *FindingReconciler) markEnrichPending(ctx context.Context, finding *cand
 func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *candorv1alpha1.Finding, policy *candorv1alpha1.SignalPolicy) error {
 	log := logf.FromContext(ctx)
 
-	if r.GitOps == nil || r.ComputeFix == nil || policy == nil || policy.Spec.GitOpsRepo == nil {
+	// An unset ImageRepository is "not configured" too, not "no fix": marking every Finding's
+	// fingerprint here would keep them from a pull request once it is set.
+	if r.GitOps == nil || r.ComputeFix == nil || policy == nil || policy.Spec.GitOpsRepo == nil ||
+		policy.Spec.GitOpsRepo.ImageRepository == "" {
 		return nil
 	}
 	if len(finding.Status.Hypotheses) == 0 || finding.Status.Hypotheses[0].RecommendedAction != candorv1alpha1.ActionProposePullRequest {
@@ -672,8 +708,9 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 	if finding.Status.ProposedPullRequestFingerprint == finding.Status.Fingerprint {
 		return nil
 	}
-	// A resolved Finding keeps its hypotheses, and an attempt that was held back would otherwise go
-	// ahead for an issue that is gone. Not marked, so it is attempted if the issue comes back.
+	// A resolved Finding keeps its fixed image and hypotheses, and an attempt that was held back
+	// would otherwise go ahead for an issue that is gone. Not marked, so it is attempted if the
+	// issue comes back.
 	if finding.Status.VerificationOutcome == signal.VerificationResolved {
 		return nil
 	}
@@ -693,7 +730,17 @@ func (r *FindingReconciler) tryProposePullRequest(ctx context.Context, finding *
 		return nil
 	}
 
-	fix, ok, err := r.ComputeFix(ctx, r.Client, finding)
+	fix, ok, err := r.ComputeFix(ctx, r.Client, finding, policy.Spec.GitOpsRepo)
+	// Neither of these marks the fingerprint: the first settles by itself, the second may be a
+	// mistake in the policy, and correcting it must bring the pull request back.
+	if errors.Is(err, gitops.ErrStaleFinding) {
+		return nil
+	}
+	if errors.Is(err, gitops.ErrOtherRepository) {
+		log.Info("no pull request: "+err.Error(), "finding", finding.Name)
+		r.Recorder.Eventf(finding, corev1.EventTypeWarning, "FixedImageRepositoryMismatch", "no pull request: %s", err)
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("computing fix for Finding %s/%s: %w", finding.Namespace, finding.Name, err)
 	}

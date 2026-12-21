@@ -9,13 +9,18 @@
 package gitops
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
+	"github.com/teerakarna/candor/internal/signal"
 )
 
 // Fix is a concrete, single-value image tag bump - the only kind of patch this slice computes.
@@ -24,8 +29,8 @@ import (
 type Fix struct {
 	// Repository is the image repository the fix applies to, e.g. "ghcr.io/foo/bar".
 	Repository string
-	// CurrentTag is the tag the GitOps file holds. An Opener fills it in from the file, which is
-	// what says what is deployed.
+	// CurrentTag is the tag the GitOps file holds. An Opener fills it in from the file, since the
+	// file, not the signal's sender, says what is deployed.
 	CurrentTag string
 	// NewTag is the tag to patch the GitOps repo to.
 	NewTag string
@@ -50,8 +55,64 @@ var (
 // "fixes #12" would take effect (issue #209), so a fix from any source is checked before it is
 // used. The current tag is checked by patchTag, once it has been read from the file.
 func (f Fix) Valid() bool {
-	return len(f.Repository) <= maxRepositoryLength && repositoryPattern.MatchString(f.Repository) &&
-		tagPattern.MatchString(f.NewTag)
+	return validRepository(f.Repository) && tagPattern.MatchString(f.NewTag)
+}
+
+func validRepository(repository string) bool {
+	return len(repository) <= maxRepositoryLength && repositoryPattern.MatchString(repository)
+}
+
+// ParseImage splits a tagged image reference such as "ghcr.io/foo/api:1.4.2" into its repository
+// and tag. ok is false for anything else, including a reference with a digest or with no tag.
+func ParseImage(ref string) (repository, tag string, ok bool) {
+	i := strings.LastIndexByte(ref, ':')
+	// A colon followed by a slash belongs to a registry port, as in "localhost:5000/foo".
+	if i < 0 || strings.ContainsRune(ref[i+1:], '/') {
+		return "", "", false
+	}
+	repository, tag = ref[:i], ref[i+1:]
+	if !validRepository(repository) || !tagPattern.MatchString(tag) {
+		return "", "", false
+	}
+	return repository, tag, true
+}
+
+var (
+	// ErrStaleFinding means the Finding's spec is newer than its fingerprint. The status write that
+	// follows triggers another reconcile, so the caller must not record an outcome now.
+	ErrStaleFinding = errors.New("the Finding's fingerprint does not match its spec yet")
+	// ErrOtherRepository means the fixed image is not the one the GitOps file holds. That can be a
+	// mistake in the policy, so the caller must not record it as this Finding's final outcome.
+	ErrOtherRepository = errors.New("the fixed image is not from gitOpsRepo.imageRepository")
+)
+
+// ComputeFix derives a Fix from the fixed image a Finding's signal named (FindingSpec.FixedImage,
+// issue #223). ok is false when the signal named none or it is not a tagged image reference. The
+// file at repo.Path holds the tag of repo.ImageRepository, so an image from anywhere else is
+// refused with ErrOtherRepository. The repositories are compared as written, so "nginx" and
+// "docker.io/library/nginx" do not match.
+func ComputeFix(_ context.Context, _ client.Client, finding *candorv1alpha1.Finding, repo *candorv1alpha1.GitOpsRepo) (Fix, bool, error) {
+	if finding.Spec.FixedImage == "" || repo == nil || repo.ImageRepository == "" {
+		return Fix{}, false, nil
+	}
+	// signal.Ingest writes the spec before the fingerprint in the status. Between the two, the
+	// fixed image here is newer than the fingerprint a pull request would be recorded against, and
+	// a second one would open once the fingerprint catches up.
+	src := finding.Spec.Source
+	if finding.Status.Fingerprint != signal.Fingerprint(signal.Signal{
+		Provider: src.Provider, Namespace: finding.Namespace, Kind: src.Kind, Name: src.Name,
+		Severity: finding.Spec.Severity, Summary: finding.Spec.Summary, FixedImage: finding.Spec.FixedImage,
+	}) {
+		return Fix{}, false, ErrStaleFinding
+	}
+	repository, tag, ok := ParseImage(finding.Spec.FixedImage)
+	if !ok {
+		return Fix{}, false, nil
+	}
+	if repository != repo.ImageRepository {
+		return Fix{}, false, fmt.Errorf("%w: got %q, want %q", ErrOtherRepository, repository, repo.ImageRepository)
+	}
+	return Fix{Repository: repository, NewTag: tag}, true, nil
 }
 
 // defaultBaseBranch is what GitHubOpener and GitLabOpener target when GitOpsRepo.BaseBranch is
@@ -91,11 +152,11 @@ func prTitle(fix Fix) string {
 // there in the PR.
 func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 	var b strings.Builder
-	// The summary comes from a scanner or a webhook sender, the image reference and versions from
-	// a scanner's report, and each cause and rationale from the model. None of it is written as
-	// markdown: it goes in code blocks and code spans, where an @mention notifies nobody, a link
-	// or image does not render, and an unclosed fence or emphasis marker cannot swallow the rest
-	// of the description (issue #198).
+	// The summary comes from a scanner or a webhook sender, the image reference and tags from the
+	// sender and the GitOps file, and each cause and rationale from the model. None of it is
+	// written as markdown: it goes in code blocks and code spans, where an @mention notifies
+	// nobody, a link or image does not render, and an unclosed fence or emphasis marker cannot
+	// swallow the rest of the description (issue #198).
 	fmt.Fprintf(&b, "Candor detected:\n\n%s\n\n", codeBlock(finding.Spec.Summary))
 	if fix.CurrentTag == "" {
 		fmt.Fprintf(&b, "Sets %s to %s. The file had no tag.\n", codeSpan(fix.Repository), codeSpan(fix.NewTag))
@@ -114,11 +175,10 @@ func prBody(fix Fix, finding *candorv1alpha1.Finding) string {
 		}
 	}
 
-	// A real differentiator (docs/design.md pillar 4) that was previously invisible in the one
-	// place a reviewer is actually looking: nothing told them this fix gets checked for real
-	// after merge. Stated here, not just left to candor_verification_transitions_total.
-	b.WriteString("\n---\nThis fix will be verified after merge: once the image updates, Candor " +
-		"re-checks the underlying scan and marks this Finding Resolved or Recurred.\n")
+	// Said here because this is where a reviewer looks. Only a new report from the source changes
+	// the outcome (signal.Ingest), and a webhook sender may never send one.
+	b.WriteString("\n---\nCandor does not check this fix itself. After merge, this Finding is marked Resolved " +
+		"only when its source reports the signal again below the policy's minimum severity.\n")
 	fmt.Fprintf(&b, "\nOpened automatically by [Candor](https://github.com/teerakarna/candor) for Finding `%s/%s` (fingerprint `%s`).\n",
 		finding.Namespace, finding.Name, shortFingerprint(finding.Status.Fingerprint))
 	return b.String()

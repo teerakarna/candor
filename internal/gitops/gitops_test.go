@@ -1,10 +1,12 @@
 package gitops
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	candorv1alpha1 "github.com/teerakarna/candor/api/v1alpha1"
+	"github.com/teerakarna/candor/internal/signal"
 )
 
 const (
@@ -38,8 +40,8 @@ func TestPrBody_IncludesVerificationNoticeAndTraceability(t *testing.T) {
 		"Cause: outdated libfoo",
 		"Rationale: CVE fixed in a newer release",
 		"1. 80% confidence",
-		"verified after merge",
-		"Resolved or Recurred",
+		"Candor does not check this fix itself",
+		"below the policy's minimum severity",
 		testNamespace + "/finding",
 		shortFingerprint(finding.Status.Fingerprint),
 	} {
@@ -142,7 +144,7 @@ func TestPrBody_UntrustedTextDoesNotRenderAsMarkup(t *testing.T) {
 		}
 	}
 	// What Candor itself writes after the untrusted text still renders.
-	for _, want := range []string{"verified after merge", "[Candor](https://github.com/teerakarna/candor)", "2. 20% confidence"} {
+	for _, want := range []string{"Candor does not check this fix itself", "[Candor](https://github.com/teerakarna/candor)", "2. 20% confidence"} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("%q should be outside code, as Candor's own text. Outside code:\n%s", want, rendered)
 		}
@@ -251,5 +253,64 @@ func TestPrBody_SaysWhenTheOrderIsUnknown(t *testing.T) {
 		if got := strings.Contains(body, "not a downgrade"); got != want {
 			t.Errorf("new tag %q: warning = %v, want %v", newTag, got, want)
 		}
+	}
+}
+
+func TestParseImage(t *testing.T) {
+	for ref, want := range map[string][2]string{
+		"ghcr.io/foo/api:1.4.3":     {"ghcr.io/foo/api", "1.4.3"},
+		"redis:7":                   {"redis", "7"},
+		"localhost:5000/foo/api:v1": {"localhost:5000/foo/api", "v1"},
+	} {
+		repository, tag, ok := ParseImage(ref)
+		if !ok || repository != want[0] || tag != want[1] {
+			t.Errorf("ParseImage(%q) = %q, %q, %v, want %q", ref, repository, tag, ok, want)
+		}
+	}
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	for _, ref := range []string{
+		"", "nginx", "localhost:5000/foo", "nginx:", ":1.0", "nginx" + digest, "nginx:1.0" + digest,
+		"nginx:1.0 fixes #12", "nginx:1.0\n", "foo bar:1.0",
+	} {
+		if _, _, ok := ParseImage(ref); ok {
+			t.Errorf("ParseImage(%q) ok = true, want false", ref)
+		}
+	}
+}
+
+func TestComputeFix(t *testing.T) {
+	const otherRepository = "ghcr.io/foo/worker"
+	for name, tt := range map[string]struct {
+		fixedImage, imageRepository string
+		staleFingerprint            bool
+		want                        bool
+		wantErr                     error
+	}{
+		"matching repository":      {testRepository + ":" + testNewTag, testRepository, false, true, nil},
+		"no fixed image":           {"", testRepository, false, false, nil},
+		"another repository":       {otherRepository + ":" + testNewTag, testRepository, false, false, ErrOtherRepository},
+		"no imageRepository set":   {testRepository + ":" + testNewTag, "", false, false, nil},
+		"not an image reference":   {testRepository, testRepository, false, false, nil},
+		"fingerprint not yet kept": {testRepository + ":" + testNewTag, testRepository, true, false, ErrStaleFinding},
+	} {
+		t.Run(name, func(t *testing.T) {
+			finding := testFindingForPR()
+			finding.Spec.FixedImage = tt.fixedImage
+			finding.Status.Fingerprint = signal.Fingerprint(signal.Signal{
+				Namespace: finding.Namespace, Summary: finding.Spec.Summary, FixedImage: tt.fixedImage,
+			})
+			if tt.staleFingerprint {
+				finding.Status.Fingerprint = "stale"
+			}
+			repo := testRepo()
+			repo.ImageRepository = tt.imageRepository
+			fix, ok, err := ComputeFix(t.Context(), nil, finding, repo)
+			if !errors.Is(err, tt.wantErr) || ok != tt.want {
+				t.Fatalf("ComputeFix() ok = %v, err = %v, want ok %v, err %v", ok, err, tt.want, tt.wantErr)
+			}
+			if ok && (fix.Repository != testRepository || fix.NewTag != testNewTag) {
+				t.Errorf("ComputeFix() = %+v", fix)
+			}
+		})
 	}
 }
