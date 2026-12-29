@@ -6,11 +6,11 @@ evidence gap #7 answer promises ([issue #106](https://github.com/teerakarna/cand
 extended to Ollama candidate models by
 [issue #107](https://github.com/teerakarna/candor/issues/107)).
 
-`fixtures.go` holds the suite: eight cases, each a real-shaped `llm.Request` paired with the
-answer a correct enrichment should produce. Four are real, named CVEs with a single fixed version
-(Log4Shell, the Struts OGNL RCE, Heartbleed, the curl SOCKS5 overflow) where
-`ProposePullRequest` is the right call. Four are cases where it isn't: two vulnerability-report
-shapes with no clean single fix, and two generic-webhook-shaped findings (an RBAC
+`fixtures.go` holds the suite: nine cases, each a real-shaped `llm.Request` paired with the
+answer a correct enrichment should produce. Four are real, named CVEs (Log4Shell, the Struts
+OGNL RCE, Heartbleed, the curl SOCKS5 overflow) where the sender names a fixed image, so
+`ProposePullRequest` is the right call. Five are cases where it isn't: a CVE with a fixed package
+version but no fixed image, two vulnerability-report shapes with no clean single fix, and two generic-webhook-shaped findings (an RBAC
 misconfiguration, a Falco runtime anomaly) that aren't dependency fixes at all.
 
 `score.go` grades `Hypotheses[0]` specifically - the same hypothesis
@@ -58,6 +58,9 @@ Compare models on action accuracy, which is graded against the closed action cat
 accuracy is printed as informational only: it is a substring match, and every accepted word is
 already in the fixture's own summary, so a model that repeats the input passes (issue #155). Don't
 read a cause score as a diagnosis score, and don't tune the cause word lists to move it.
+
+The committed `report.md` predates the fixed image in the prompt and fixtures (issue #223), so its
+numbers do not describe the current prompt.
 
 Prints the report and writes it to `report.md` in this directory. Commit the refreshed
 `report.md` when you want the published numbers to reflect a new run (a new fixture, a model

@@ -44,6 +44,14 @@ type FindingSpec struct {
 	// own data.
 	// +required
 	Summary string `json:"summary"`
+
+	// fixedImage is the image the signal's sender says fixes this finding, as a tagged image
+	// reference such as "ghcr.io/foo/api:1.4.2". Set only by the webhook provider, from its
+	// payload. ProposePullRequest uses it as the new tag, and only when its repository matches
+	// the SignalPolicy's gitOpsRepo.imageRepository (issue #223).
+	// +kubebuilder:validation:MaxLength=384
+	// +optional
+	FixedImage string `json:"fixedImage,omitempty"`
 }
 
 // FindingSource identifies where a Finding came from.

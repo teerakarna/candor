@@ -338,14 +338,14 @@ budget explicitly, or it is not a solution.
    paths are best-effort: a failure is logged and counted (`candor_webhook_sends_total`), never
    returned as an error - a flaky notification endpoint must not make Finding reconciliation or
    the digest loop get stuck.
-9. `ProposePullRequest` action against the GitOps repo. **Done, with no fix source since #216.**
+9. `ProposePullRequest` action against the GitOps repo. **Done.**
    Fires only when a fix is independently, mechanically verifiable from the raw signal
    (`FindingReconciler.ComputeFix`), regardless of what the LLM recommends; no such fix, no PR. It
    first used the `fixedVersion` every vulnerability in a Trivy `VulnerabilityReport` agreed on,
-   but that is a package version inside the image, not an image tag, so no fix source is wired
-   until one that names a fixed image exists (#223). An attempt that fails halfway is
-   continued, Findings that need the same change share one pull request, and only a new pull request
-   is charged to the budgets (`internal/gitops`, `propose`).
+   but that is a package version inside the image, not an image tag (#216). The source is now
+   `fixedImage` in a webhook payload, matched against `gitOpsRepo.imageRepository` (#223). An
+   attempt that fails halfway is continued, Findings that need the same change share one pull
+   request, and only a new pull request is charged to the budgets (`internal/gitops`, `propose`).
    Shipped with all three brakes this rule requires in the same change: a per-namespace cap that
    degrades to `Notify` on exhaustion, a cluster-wide cap via the new cluster-scoped
    `OperatingPolicy` CRD that - unlike every other budget in Candor - fails *closed* when no

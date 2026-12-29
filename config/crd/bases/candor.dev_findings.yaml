@@ -64,6 +64,14 @@ spec:
           spec:
             description: spec defines the desired state of Finding
             properties:
+              fixedImage:
+                description: |-
+                  fixedImage is the image the signal's sender says fixes this finding, as a tagged image
+                  reference such as "ghcr.io/foo/api:1.4.2". Set only by the webhook provider, from its
+                  payload. ProposePullRequest uses it as the new tag, and only when its repository matches
+                  the SignalPolicy's gitOpsRepo.imageRepository (issue #223).
+                maxLength: 384
+                type: string
               severity:
                 description: severity of the underlying signal - the raw signal severity,
                   not an LLM judgement.
