@@ -69,6 +69,10 @@ type Signal struct {
 	// Summary is a short, deterministic, human-readable description.
 	Summary string
 
+	// FixedImage is the tagged image reference the sender says fixes this signal (issue #223), or
+	// empty. Only the webhook provider sets it.
+	FixedImage string
+
 	// RefKind, RefName identify the object this signal was read from (e.g. a Trivy
 	// VulnerabilityReport), for traceability back to raw evidence. Same namespace as the signal.
 	RefKind string

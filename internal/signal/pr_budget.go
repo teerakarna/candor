@@ -82,3 +82,24 @@ func CheckPullRequestBudget(ctx context.Context, c client.Client, policy *candor
 
 	return allowed, nil
 }
+
+// RefundPullRequestBudget gives back the unit CheckPullRequestBudget just took from policy, for an
+// attempt the cluster-wide budget then refused or could not record. Without it a namespace spends its own window on
+// pull requests that were never opened.
+func RefundPullRequestBudget(ctx context.Context, c client.Client, policy *candorv1alpha1.SignalPolicy) error {
+	if policy.Status.PullRequestsOpened == 0 {
+		return nil
+	}
+	policy.Status.PullRequestsOpened--
+	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+		Type:               "PullRequestBudgetExhausted",
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonWithinBudget,
+		Message:            fmt.Sprintf("%d/%d pull requests opened this window", policy.Status.PullRequestsOpened, MaxPullRequests(policy)),
+		ObservedGeneration: policy.Generation,
+	})
+	if err := c.Status().Update(ctx, policy); err != nil {
+		return fmt.Errorf("refunding pull request budget on SignalPolicy %s/%s: %w", policy.Namespace, policy.Name, err)
+	}
+	return nil
+}

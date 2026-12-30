@@ -135,6 +135,10 @@ Matching is exact by construction: if the underlying signal's content actually c
 fingerprint changes too, the Suppression no longer matches, and the Finding resurfaces on its own
 - there's nothing to remember to delete or update.
 
+A webhook payload's `fixedImage` is part of that content. A sender that names a new image on every
+rebuild gives the Finding a new fingerprint each time, so a Suppression on it lasts only until the
+next one.
+
 ### Webhook notifications and digests
 
 Set `spec.webhook.url` on a `SignalPolicy` to get a JSON POST on every Finding created, resolved,
@@ -208,13 +212,19 @@ Secret - no cluster-wide Secret access, ever.
 
 Candor's default write path is a pull request against your GitOps repo, never a direct cluster
 mutation. It only fires when a fix is independently, mechanically verifiable from the raw signal,
-regardless of what the LLM recommends. No such fix, no PR. The repository, current tag and new tag
-must also be valid image reference parts, so a list such as `1.2.3, 2.0.0` gets no PR.
+regardless of what the LLM recommends. No such fix, no PR.
 
-**No source of a new tag exists yet, so no pull request is opened today.** A Trivy
-`VulnerabilityReport`'s `fixedVersion` is the version of a package inside the image, not an image
-tag, so it is not used (#216). A source that names a fixed image is tracked in #223. Until then a
-Finding recommending `ProposePullRequest` falls back to `Notify`.
+The new tag comes from the webhook receiver above. A sender that knows which image fixes the
+signal, such as the pipeline that rebuilt it, adds `"fixedImage":"ghcr.io/your-org/api:1.4.2"` to
+the payload. It must be a tagged reference with no digest, and its repository must be exactly the
+policy's `gitOpsRepo.imageRepository`, so one service's tag cannot land in another service's file.
+The pull request goes to the repo of the policy whose secret signed the delivery. The current tag
+is read from the file; if it is already the new one or a later one, no PR opens. The LLM must also
+recommend `ProposePullRequest`. Findings that need the same change share one PR, and once that PR
+is closed or merged, Candor does not propose the same tag for that file again.
+
+Trivy findings get no PR: a `VulnerabilityReport`'s `fixedVersion` is the version of a package
+inside the image, not an image tag (#216). They fall back to `Notify`.
 
 GitHub and GitLab (SaaS or self-hosted) are both supported - set `gitOpsRepo.provider` to pick one
 (defaults to `github`) and `gitOpsRepo.host` if it's a self-hosted GitLab or a GitHub Enterprise
@@ -262,7 +272,10 @@ kind: SignalPolicy
 metadata:
   name: default
 spec:
-  providers: [trivy]
+  providers: [trivy, webhook]
+  webhookReceiver:                 # the source of the new tag, see above
+    secretRef:
+      name: webhook-secret
   gitOpsRepo:
     provider: github                # optional, defaults to github - set to "gitlab" for GitLab
     # host: https://ghe.example.com # optional - self-hosted GitHub Enterprise or GitLab only
@@ -271,6 +284,7 @@ spec:
     baseBranch: main               # optional, defaults to main
     path: apps/api/values.yaml
     yamlPath: image.tag
+    imageRepository: ghcr.io/your-org/api # the image that tag belongs to - unset means no PRs
     secretRef:
       name: github-token
   pullRequestBudget:                # optional - omitting it still applies a conservative

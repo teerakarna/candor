@@ -274,7 +274,8 @@ func main() {
 		// a global "enabled" concept of its own - ProposePullRequest only ever activates
 		// per-namespace, opt-in, via that namespace's own SignalPolicy.Spec.GitOpsRepo, and which
 		// backend within that is GitOpsRepo.Provider's own choice, not this wiring's.
-		GitOps: &gitops.MultiOpener{GitHub: &gitops.GitHubOpener{}, GitLab: &gitops.GitLabOpener{}},
+		GitOps:     &gitops.MultiOpener{GitHub: &gitops.GitHubOpener{}, GitLab: &gitops.GitLabOpener{}},
+		ComputeFix: gitops.ComputeFix,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "finding")
 		os.Exit(1)

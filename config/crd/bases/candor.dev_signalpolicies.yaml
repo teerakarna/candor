@@ -109,6 +109,13 @@ spec:
                       GitOps token to whatever host is named here.
                     pattern: ^https?://.+$
                     type: string
+                  imageRepository:
+                    description: |-
+                      imageRepository is the image repository whose tag sits at YAMLPath, e.g. "ghcr.io/foo/api".
+                      ProposePullRequest only proposes a fixed image from this repository, so a signal naming
+                      another image's tag cannot land in this file. Unset means no pull request is proposed.
+                    maxLength: 255
+                    type: string
                   owner:
                     description: |-
                       owner is the GitHub organisation/user or GitLab namespace that owns the repository, e.g.
